@@ -1,0 +1,880 @@
+using System.Globalization;
+using System.Xml.Linq;
+using PlaneDesign.Core.Export;
+using PlaneDesign.Core.Models;
+using PlaneDesign.Core.Sections;
+using PlaneDesign.Core.Weight;
+using Xunit;
+
+namespace PlaneDesign.Tests;
+
+public sealed class WeightAndExportTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public WeightAndExportTests()
+    {
+        _tempDir = Path.Combine(
+            Path.GetTempPath(),
+            "PlaneDesignPhase3Tests",
+            Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempDir))
+            {
+                Directory.Delete(_tempDir, recursive: true);
+            }
+        }
+        catch
+        {
+            // テスト後始末のため失敗時は無視
+        }
+    }
+
+    [Fact]
+    public void WeightAndInertiaCalculator_RealAirfoilVsPlateMode_ComputesExactWingFoamMass()
+    {
+        var airfoil = CreateNaca0012Airfoil("NACA0012");
+        var unitArea = WeightAndInertiaCalculator.ComputeUnitAirfoilArea(airfoil);
+        const double foamDensity = 0.0104;
+        const double rootChordMm = 200.0;
+        const double tipChordMm = 120.0;
+        const double spanMm = 500.0;
+        const double plateThicknessMm = 6.0;
+
+        var wing = new WingPart
+        {
+            Name = "MainWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            Origin = Point3D.Zero,
+            Sections =
+            [
+                new WingSection(0.0, rootChordMm, 0.0, AirfoilId: airfoil.Id),
+                new WingSection(spanMm, tipChordMm, 20.0, AirfoilId: airfoil.Id)
+            ]
+        };
+
+        var project = PlaneProject.CreateNew("WingFoamComparison") with
+        {
+            Airfoils = [airfoil],
+            Parts = [wing],
+            WeightSettings = new WeightSettings(FoamDensityGPerCm3: foamDensity)
+        };
+
+        var realResult = WeightAndInertiaCalculator.Calculate(
+            project,
+            new WeightCalculationOptions(UseStandardElectronicsPresets: false, PlateWingThicknessMm: null));
+
+        var plateResult = WeightAndInertiaCalculator.Calculate(
+            project,
+            new WeightCalculationOptions(UseStandardElectronicsPresets: false, PlateWingThicknessMm: plateThicknessMm));
+
+        var expectedRealVolumeCm3 = 2.0 * unitArea * spanMm
+            * (rootChordMm * rootChordMm + rootChordMm * tipChordMm + tipChordMm * tipChordMm)
+            / 3.0 / 1000.0;
+        var expectedRealMassG = expectedRealVolumeCm3 * foamDensity;
+
+        var expectedPlateVolumeCm3 = 2.0 * 0.5 * (rootChordMm + tipChordMm) * spanMm * plateThicknessMm / 1000.0;
+        var expectedPlateMassG = expectedPlateVolumeCm3 * foamDensity;
+
+        Assert.InRange(Math.Abs(realResult.WingFoamMassGrams - expectedRealMassG), 0.0, 1e-6);
+        Assert.InRange(Math.Abs(plateResult.WingFoamMassGrams - expectedPlateMassG), 0.0, 1e-6);
+        Assert.NotEqual(realResult.WingFoamMassGrams, plateResult.WingFoamMassGrams);
+    }
+
+    [Fact]
+    public void WeightAndInertiaCalculator_200gClassPlane_ComputesFourElementsPresetsInertiaAndSiConversions()
+    {
+        var airfoil = CreateNaca0012Airfoil("NACA0012");
+        var fuselage = new FuselagePart
+        {
+            Name = "Fuselage",
+            Kind = PartKind.Fuselage,
+            Role = PartRole.Fuselage,
+            Origin = Point3D.Zero,
+            Stations =
+            [
+                new FuselageStation(0.0, SectionPresetKind.Ellipse, 30.0, 20.0, 20.0),
+                new FuselageStation(150.0, SectionPresetKind.Ellipse, 70.0, 45.0, 40.0),
+                new FuselageStation(650.0, SectionPresetKind.Ellipse, 40.0, 25.0, 25.0)
+            ],
+            HollowZones =
+            [
+                new HollowZone(80.0, 400.0, WallThicknessMm: 8.0, MinInnerRadiusMm: 2.0)
+            ]
+        };
+
+        var mainWing = new WingPart
+        {
+            Name = "MainWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            Origin = new Point3D(180.0, 0.0, 25.0),
+            Sections =
+            [
+                new WingSection(0.0, 240.0, 0.0, DihedralDeg: 5.0, AirfoilId: airfoil.Id),
+                new WingSection(550.0, 160.0, 25.0, DihedralDeg: 5.0, AirfoilId: airfoil.Id)
+            ]
+        };
+
+        var hTail = new WingPart
+        {
+            Name = "HTail",
+            Kind = PartKind.HTail,
+            Role = PartRole.HorizontalTail,
+            Symmetry = true,
+            Origin = new Point3D(580.0, 0.0, 10.0),
+            Sections =
+            [
+                new WingSection(0.0, 100.0, 0.0, AirfoilId: airfoil.Id),
+                new WingSection(170.0, 65.0, 10.0, AirfoilId: airfoil.Id)
+            ]
+        };
+
+        var hardware = new WeightItem(
+            Id: Guid.NewGuid(),
+            Name: "CarbonSparAndLinkage",
+            Category: "Hardware",
+            MassGrams: 12.0,
+            Quantity: 1,
+            CenterOfGravityMm: new Point3D(240.0, 0.0, 20.0));
+
+        var project = PlaneProject.CreateNew("200gClassPlane") with
+        {
+            Airfoils = [airfoil],
+            Parts = [fuselage, mainWing, hTail],
+            WeightSettings = new WeightSettings(
+                FoamDensityGPerCm3: 0.015,
+                CustomItems: [hardware])
+        };
+
+        var result = WeightAndInertiaCalculator.Calculate(project);
+
+        Assert.True(result.StandardElectronicsApplied);
+        Assert.True(result.WingFoamMassGrams > 0.0);
+        Assert.True(result.FuselageFoamMassGrams > 0.0);
+        Assert.True(result.ElectronicsMassGrams > 0.0);
+        Assert.Equal(12.0, result.CustomItemsMassGrams, precision: 9);
+
+        var expectedTotal = result.WingFoamMassGrams
+            + result.FuselageFoamMassGrams
+            + result.ElectronicsMassGrams
+            + result.CustomItemsMassGrams;
+        Assert.Equal(expectedTotal, result.TotalMassGrams, precision: 9);
+        Assert.InRange(
+            result.TotalMassGrams,
+            WeightAndInertiaCalculator.MinAutoPresetTotalMassGrams,
+            WeightAndInertiaCalculator.MaxAutoPresetTotalMassGrams);
+        Assert.True(result.MinTotalMassGrams < result.TotalMassGrams);
+        Assert.True(result.MaxTotalMassGrams > result.TotalMassGrams);
+
+        Assert.True(result.InertiaMm2G.Ixx > 0.0);
+        Assert.True(result.InertiaMm2G.Iyy > 0.0);
+        Assert.True(result.InertiaMm2G.Izz > 0.0);
+
+        Assert.Equal(result.TotalMassGrams * 1e-3, result.Si.TotalMassKg, precision: 12);
+        Assert.Equal(result.CenterOfGravityMm.X * 1e-3, result.Si.CgXM, precision: 12);
+        Assert.Equal(result.CenterOfGravityMm.Y * 1e-3, result.Si.CgYM, precision: 12);
+        Assert.Equal(result.CenterOfGravityMm.Z * 1e-3, result.Si.CgZM, precision: 12);
+        Assert.Equal(result.InertiaMm2G.Ixx * 1e-9, result.Si.IxxKgM2, precision: 15);
+        Assert.Equal(result.InertiaMm2G.Iyy * 1e-9, result.Si.IyyKgM2, precision: 15);
+        Assert.Equal(result.InertiaMm2G.Izz * 1e-9, result.Si.IzzKgM2, precision: 15);
+        Assert.Equal(result.InertiaMm2G.Ixz * 1e-9, result.Si.IxzKgM2, precision: 15);
+    }
+
+    [Theory]
+    [InlineData("UltraLight", 0.0, false, false, "150g 未満")]
+    [InlineData("Heavy", 320.0, false, false, "400g 超")]
+    [InlineData("MultiEngine", 80.0, true, false, "双発以上")]
+    [InlineData("Autonomous", 80.0, false, true, "自動操縦機")]
+    public void WeightAndInertiaCalculator_PresetGuards_DoNotApplyStandardPresetsAndEmitWarning(
+        string _,
+        double extraHardwareGrams,
+        bool isMultiEngine,
+        bool isAutonomous,
+        string expectedWarningFragment)
+    {
+        var airfoil = CreateNaca0012Airfoil("NACA0012");
+        var smallWing = new WingPart
+        {
+            Name = "Wing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            Origin = Point3D.Zero,
+            Sections =
+            [
+                new WingSection(0.0, 150.0, 0.0, AirfoilId: airfoil.Id),
+                new WingSection(350.0, 100.0, 10.0, AirfoilId: airfoil.Id)
+            ]
+        };
+
+        var customItems = extraHardwareGrams > 0.0
+            ? new[]
+            {
+                new WeightItem(Guid.NewGuid(), "Payload", "Hardware", extraHardwareGrams, 1, Point3D.Zero)
+            }
+            : Array.Empty<WeightItem>();
+
+        var project = PlaneProject.CreateNew("GuardCheck") with
+        {
+            Airfoils = [airfoil],
+            Parts = [smallWing],
+            WeightSettings = new WeightSettings(
+                FoamDensityGPerCm3: 0.0104,
+                IsMultiEngine: isMultiEngine,
+                IsAutonomous: isAutonomous,
+                CustomItems: customItems)
+        };
+
+        var result = WeightAndInertiaCalculator.Calculate(project);
+
+        Assert.False(result.StandardElectronicsApplied);
+        Assert.Equal(0.0, result.ElectronicsMassGrams, precision: 9);
+        Assert.Contains(result.Warnings, w => w.Contains(expectedWarningFragment, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AeroPreflightChecker_ValidAsciiCcwProject_AllowsExport()
+    {
+        var airfoil = CreateNaca0012Airfoil("NACA0012");
+        var project = CreateTwoTailProject("CleanProject", airfoil, hTailZ: 0.0, vTailZ: 10.0);
+        var outDir = Path.Combine(_tempDir, "clean_export");
+
+        var result = AeroPreflightChecker.Check(project, outDir, [30_000.0, 60_000.0]);
+
+        Assert.True(result.CanExport);
+        Assert.Empty(result.Issues);
+    }
+
+    [Fact]
+    public void AeroPreflightChecker_NonAsciiPathOrAirfoilName_BlocksExportWithError()
+    {
+        var asciiFoil = CreateNaca0012Airfoil("NACA0012");
+        var cleanProject = CreateTwoTailProject("AsciiPlane", asciiFoil, hTailZ: 0.0, vTailZ: 10.0);
+        var nonAsciiPath = Path.Combine(_tempDir, "日本語出力");
+
+        var pathResult = AeroPreflightChecker.Check(cleanProject, nonAsciiPath);
+        Assert.False(pathResult.CanExport);
+        Assert.Contains(
+            pathResult.Issues,
+            i => i.Severity == PreflightSeverity.Error && i.Code == "NON_ASCII_PATH_OR_NAME");
+
+        var nonAsciiFoil = CreateNaca0012Airfoil("主翼用翼型");
+        var foilProject = CreateTwoTailProject("AsciiPlane", nonAsciiFoil, hTailZ: 0.0, vTailZ: 10.0);
+        var asciiPath = Path.Combine(_tempDir, "ascii_out");
+
+        var foilResult = AeroPreflightChecker.Check(foilProject, asciiPath);
+        Assert.False(foilResult.CanExport);
+        Assert.Contains(
+            foilResult.Issues,
+            i => i.Severity == PreflightSeverity.Error && i.Code == "NON_ASCII_PATH_OR_NAME");
+    }
+
+    [Fact]
+    public void AeroPreflightChecker_DuplicateRoundedReynolds_EmitsWarning()
+    {
+        var airfoil = CreateNaca0012Airfoil("NACA0012");
+        var project = CreateTwoTailProject("ReCollision", airfoil, hTailZ: 0.0, vTailZ: 10.0);
+        var outDir = Path.Combine(_tempDir, "re_collision");
+
+        var result = AeroPreflightChecker.Check(project, outDir, [28_000.0, 31_000.0]);
+
+        Assert.True(result.CanExport);
+        var issue = Assert.Single(result.Issues);
+        Assert.Equal(PreflightSeverity.Warning, issue.Severity);
+        Assert.Equal("DUPLICATE_ROUNDED_RE", issue.Code);
+        Assert.Contains("Re0.03", issue.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AeroPreflightChecker_TailZOverlap_EmitsWarning()
+    {
+        var airfoil = CreateNaca0012Airfoil("NACA0012");
+        var project = CreateTwoTailProject("TailOverlap", airfoil, hTailZ: 15.0, vTailZ: 15.0);
+        var outDir = Path.Combine(_tempDir, "tail_overlap");
+
+        var result = AeroPreflightChecker.Check(project, outDir);
+
+        Assert.True(result.CanExport);
+        var issue = Assert.Single(result.Issues);
+        Assert.Equal(PreflightSeverity.Warning, issue.Severity);
+        Assert.Equal("TAIL_Z_OVERLAP", issue.Code);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Xflr5Exporter_ExportsValidXmlsAndDat_WithRootYZeroAndSynchronizedBodyFlags(bool includeBody)
+    {
+        var airfoil = CreateNaca0012Airfoil("AG25_Custom");
+        var fuselage = new FuselagePart
+        {
+            Name = "Fuselage",
+            Kind = PartKind.Fuselage,
+            Role = PartRole.Fuselage,
+            Origin = Point3D.Zero,
+            Stations =
+            [
+                new FuselageStation(0.0, SectionPresetKind.Ellipse, 20.0, 12.0, 12.0),
+                new FuselageStation(200.0, SectionPresetKind.Ellipse, 60.0, 30.0, 30.0),
+                new FuselageStation(600.0, SectionPresetKind.Ellipse, 20.0, 12.0, 12.0)
+            ]
+        };
+
+        var mainWing = new WingPart
+        {
+            Name = "MainWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            Origin = new Point3D(120.0, 0.0, 10.0),
+            Sections =
+            [
+                new WingSection(40.0, 220.0, 0.0, DihedralDeg: 4.0, AirfoilId: airfoil.Id),
+                new WingSection(500.0, 140.0, 20.0, DihedralDeg: 4.0, AirfoilId: airfoil.Id)
+            ]
+        };
+
+        var hTail = new WingPart
+        {
+            Name = "HTail",
+            Kind = PartKind.HTail,
+            Role = PartRole.HorizontalTail,
+            Symmetry = true,
+            Origin = new Point3D(550.0, 0.0, 5.0),
+            Sections =
+            [
+                new WingSection(0.0, 100.0, 0.0, AirfoilId: airfoil.Id),
+                new WingSection(170.0, 60.0, 10.0, AirfoilId: airfoil.Id)
+            ]
+        };
+
+        var vTail = new WingPart
+        {
+            Name = "VTail",
+            Kind = PartKind.VTail,
+            Role = PartRole.VerticalTail,
+            Symmetry = false,
+            Origin = new Point3D(550.0, 0.0, 15.0),
+            Sections =
+            [
+                new WingSection(0.0, 110.0, 0.0, AirfoilId: airfoil.Id),
+                new WingSection(120.0, 60.0, 15.0, AirfoilId: airfoil.Id)
+            ]
+        };
+
+        var project = PlaneProject.CreateNew("Xflr5TestPlane") with
+        {
+            Airfoils = [airfoil],
+            Parts = [fuselage, mainWing, hTail, vTail]
+        };
+
+        var exportDir = Path.Combine(_tempDir, $"xflr5_body_{includeBody}");
+        var result = Xflr5Exporter.ExportPackage(
+            project,
+            exportDir,
+            new Xflr5ExportOptions(
+                IncludeBody: includeBody,
+                TotalMassKg: 0.2,
+                CogM: [0.18, 0.0, 0.01],
+                InertiaKgM2: [0.002, 0.004, 0.005, 0.0001]));
+
+        Assert.True(File.Exists(result.PlaneXmlPath));
+        Assert.Equal("plane.xml", Path.GetFileName(result.PlaneXmlPath));
+        Assert.Equal(3, result.PolarXmlPaths.Count);
+        Assert.Contains(result.PolarXmlPaths, p => Path.GetFileName(p) == "polar_T1.xml");
+        Assert.Contains(result.PolarXmlPaths, p => Path.GetFileName(p) == "polar_T2.xml");
+        Assert.Contains(result.PolarXmlPaths, p => Path.GetFileName(p) == "polar_T7.xml");
+        Assert.Single(result.AirfoilDatPaths);
+        Assert.True(File.Exists(result.AirfoilDatPaths[0]));
+
+        var planeDoc = XDocument.Load(result.PlaneXmlPath);
+        var planeElem = planeDoc.Root!.Element("Plane")!;
+        var expectedHasBody = includeBody ? "true" : "false";
+        var expectedIgnoreBody = includeBody ? "false" : "true";
+
+        Assert.Equal(expectedHasBody, planeElem.Element("has_body")!.Value);
+        if (includeBody)
+        {
+            Assert.NotNull(planeElem.Element("body"));
+        }
+        else
+        {
+            Assert.Null(planeElem.Element("body"));
+        }
+
+        var mainWingElem = planeElem.Elements("wing").First(w => w.Element("Type")!.Value == "MAINWING");
+        var sections = mainWingElem.Element("Sections")!.Elements("Section").ToList();
+        Assert.Equal(3, sections.Count);
+
+        var firstY = double.Parse(sections[0].Element("y_position")!.Value, CultureInfo.InvariantCulture);
+        var secondY = double.Parse(sections[1].Element("y_position")!.Value, CultureInfo.InvariantCulture);
+        Assert.Equal(0.0, firstY, precision: 6);
+        Assert.Equal(0.04, secondY, precision: 6);
+
+        var datFirstLine = File.ReadLines(result.AirfoilDatPaths[0]).First();
+        foreach (var sec in sections)
+        {
+            Assert.Equal(datFirstLine, sec.Element("Left_Side_FoilName")!.Value);
+            Assert.Equal(datFirstLine, sec.Element("Right_Side_FoilName")!.Value);
+        }
+
+        foreach (var polarPath in result.PolarXmlPaths)
+        {
+            Assert.True(File.Exists(polarPath));
+            var polarDoc = XDocument.Load(polarPath);
+            var polarElem = polarDoc.Root!.Element("Polar")!;
+            Assert.Equal(expectedIgnoreBody, polarElem.Element("Ignore_Body_Panels")!.Value);
+        }
+    }
+
+    [Fact]
+    public void Flow5Exporter_ExportsDesignYamlAndAirfoils_WithSchemaSiUnitsWingTailAndAirfoils()
+    {
+        var airfoil = CreateNaca0012Airfoil("NACA0012");
+        var mainWing = new WingPart
+        {
+            Name = "MainWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            Origin = new Point3D(100.0, 0.0, 20.0),
+            Sections =
+            [
+                new WingSection(0.0, 220.0, 0.0, DihedralDeg: 5.0, IncidenceDeg: 2.0, AirfoilId: airfoil.Id),
+                new WingSection(500.0, 140.0, 20.0, DihedralDeg: 5.0, IncidenceDeg: 2.0, WashoutDeg: 1.5, AirfoilId: airfoil.Id)
+            ]
+        };
+
+        var hTail = new WingPart
+        {
+            Name = "HTail",
+            Kind = PartKind.HTail,
+            Role = PartRole.HorizontalTail,
+            Symmetry = true,
+            Origin = new Point3D(550.0, 0.0, 5.0),
+            Sections =
+            [
+                new WingSection(0.0, 100.0, 0.0, AirfoilId: airfoil.Id),
+                new WingSection(170.0, 60.0, 10.0, AirfoilId: airfoil.Id)
+            ]
+        };
+
+        var vTail = new WingPart
+        {
+            Name = "VTail",
+            Kind = PartKind.VTail,
+            Role = PartRole.VerticalTail,
+            Symmetry = false,
+            Origin = new Point3D(550.0, 0.0, 15.0),
+            Sections =
+            [
+                new WingSection(0.0, 110.0, 0.0, AirfoilId: airfoil.Id),
+                new WingSection(120.0, 60.0, 15.0, AirfoilId: airfoil.Id)
+            ]
+        };
+
+        var project = PlaneProject.CreateNew("Flow5TestPlane") with
+        {
+            Airfoils = [airfoil],
+            Parts = [mainWing, hTail, vTail]
+        };
+
+        var exportDir = Path.Combine(_tempDir, "flow5_export");
+        var result = Flow5Exporter.ExportDesign(
+            project,
+            exportDir,
+            new Flow5ExportOptions(
+                DensityKgM3: 1.205,
+                ViscosityM2S: 1.512e-5,
+                CruiseSpeedMs: 4.1,
+                TotalMassKg: 0.22,
+                CogM: [0.16, 0.0, 0.01],
+                PolarReynolds: [35_000.0, 55_000.0]));
+
+        Assert.True(File.Exists(result.DesignYamlPath));
+        Assert.Equal("design.yaml", Path.GetFileName(result.DesignYamlPath));
+        Assert.Single(result.AirfoilDatPaths);
+        Assert.True(File.Exists(result.AirfoilDatPaths[0]));
+        Assert.Equal("airfoils", Path.GetFileName(Path.GetDirectoryName(result.AirfoilDatPaths[0])!));
+
+        var yaml = File.ReadAllText(result.DesignYamlPath);
+        Assert.Contains("schema: flow5ctl/design/1", yaml, StringComparison.Ordinal);
+        Assert.Contains("units:\n  length: m\n  mass: kg\n  speed: m/s\n  angle: deg", yaml, StringComparison.Ordinal);
+        Assert.Contains("total: 0.22", yaml, StringComparison.Ordinal);
+        Assert.Contains("airfoils:", yaml, StringComparison.Ordinal);
+        Assert.Contains("source: file:airfoils/NACA0012.dat", yaml, StringComparison.Ordinal);
+        Assert.Contains("wing:", yaml, StringComparison.Ordinal);
+        Assert.Contains("position: [0.1, 0.0, 0.02]", yaml, StringComparison.Ordinal);
+        Assert.Contains("chord: 0.22", yaml, StringComparison.Ordinal);
+        Assert.Contains("y: 0.5", yaml, StringComparison.Ordinal);
+        Assert.Contains("tail:\n  type: conventional", yaml, StringComparison.Ordinal);
+        Assert.Contains("elevator:", yaml, StringComparison.Ordinal);
+        Assert.Contains("fin:", yaml, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WeightAndInertiaCalculator_CenterlineVTailWithSymmetryTrue_CountsSingleSurfaceOnly()
+    {
+        var airfoil = CreateNaca0012Airfoil("NACA0012");
+
+        static PlaneProject BuildVTailProject(AirfoilData foil, bool symmetry) =>
+            PlaneProject.CreateNew($"VTailSym_{symmetry}") with
+            {
+                Airfoils = [foil],
+                Parts =
+                [
+                    new WingPart
+                    {
+                        Name = "CenterVTail",
+                        Kind = PartKind.VTail,
+                        Role = PartRole.VerticalTail,
+                        Symmetry = symmetry,
+                        Origin = new Point3D(500.0, 0.0, 10.0),
+                        Sections =
+                        [
+                            new WingSection(0.0, 120.0, 0.0, AirfoilId: foil.Id),
+                            new WingSection(130.0, 65.0, 15.0, AirfoilId: foil.Id)
+                        ]
+                    }
+                ]
+            };
+
+        var options = new WeightCalculationOptions(UseStandardElectronicsPresets: false);
+        var symTrueResult = WeightAndInertiaCalculator.Calculate(BuildVTailProject(airfoil, symmetry: true), options);
+        var symFalseResult = WeightAndInertiaCalculator.Calculate(BuildVTailProject(airfoil, symmetry: false), options);
+
+        Assert.Equal(symFalseResult.WingFoamMassGrams, symTrueResult.WingFoamMassGrams, precision: 12);
+        Assert.Equal(symFalseResult.Rows[0].VolumeCm3!.Value, symTrueResult.Rows[0].VolumeCm3!.Value, precision: 12);
+        Assert.Contains(symTrueResult.Warnings, w => w.Contains("1 枚分のみ計上", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void WeightAndInertiaCalculator_HollowFuselage_UpdatesRadiusOfGyrationAndIxx()
+    {
+        static PlaneProject BuildFuselageProject(IReadOnlyList<HollowZone> hollowZones) =>
+            PlaneProject.CreateNew("FuselageInertia") with
+            {
+                Parts =
+                [
+                    new FuselagePart
+                    {
+                        Name = "Fuselage",
+                        Kind = PartKind.Fuselage,
+                        Role = PartRole.Fuselage,
+                        Stations =
+                        [
+                            new FuselageStation(0.0, SectionPresetKind.Ellipse, 100.0, 60.0, 60.0),
+                            new FuselageStation(400.0, SectionPresetKind.Ellipse, 100.0, 60.0, 60.0)
+                        ],
+                        HollowZones = hollowZones
+                    }
+                ],
+                WeightSettings = new WeightSettings(FoamDensityGPerCm3: 0.015)
+            };
+
+        var options = new WeightCalculationOptions(UseStandardElectronicsPresets: false);
+        var solidResult = WeightAndInertiaCalculator.Calculate(BuildFuselageProject([]), options);
+        var hollowResult = WeightAndInertiaCalculator.Calculate(
+            BuildFuselageProject([new HollowZone(40.0, 360.0, WallThicknessMm: 8.0, MinInnerRadiusMm: 2.0)]),
+            options);
+
+        Assert.True(hollowResult.FuselageFoamMassGrams < solidResult.FuselageFoamMassGrams);
+        Assert.NotEqual(solidResult.InertiaMm2G.Ixx, hollowResult.InertiaMm2G.Ixx);
+
+        // 中空断面は質量が外周寄りに分布するため、単位質量あたりの Ixx (回転半径の2乗) が中実断面より大きくなる
+        var solidRgSquared = solidResult.InertiaMm2G.Ixx / solidResult.TotalMassGrams;
+        var hollowRgSquared = hollowResult.InertiaMm2G.Ixx / hollowResult.TotalMassGrams;
+        Assert.True(
+            hollowRgSquared > solidRgSquared,
+            $"Expected hollow Rg^2 ({hollowRgSquared:F2}) > solid Rg^2 ({solidRgSquared:F2}).");
+    }
+
+    [Fact]
+    public void Xflr5Exporter_ExplicitInertia_SetsUsePlaneInertiaFalseAndNegatesIxz()
+    {
+        var airfoil = CreateNaca0012Airfoil("NACA0012");
+        var project = CreateTwoTailProject("ExplicitInertiaPlane", airfoil, hTailZ: 5.0, vTailZ: 15.0);
+        var exportDir = Path.Combine(_tempDir, "xflr5_explicit_inertia");
+
+        var result = Xflr5Exporter.ExportPackage(
+            project,
+            exportDir,
+            new Xflr5ExportOptions(
+                IncludeBody: false,
+                TotalMassKg: 0.25,
+                CogM: [0.18, 0.0, 0.01],
+                InertiaKgM2: [0.002, 0.004, 0.005, 0.00035]));
+
+        Assert.Equal(3, result.PolarXmlPaths.Count);
+        foreach (var polarPath in result.PolarXmlPaths)
+        {
+            var polarDoc = XDocument.Load(polarPath);
+            var polarElem = polarDoc.Root!.Element("Polar")!;
+            Assert.Equal("false", polarElem.Element("Use_Plane_Inertia")!.Value);
+
+            var inertiaElem = polarElem.Element("Inertia_Value")!;
+            Assert.Equal("0.00200000", inertiaElem.Element("CoG_Ixx")!.Value);
+            Assert.Equal("0.00400000", inertiaElem.Element("CoG_Iyy")!.Value);
+            Assert.Equal("0.00500000", inertiaElem.Element("CoG_Izz")!.Value);
+            Assert.Equal("-0.00035000", inertiaElem.Element("CoG_Ixz")!.Value);
+        }
+    }
+
+    [Fact]
+    public void Xflr5Exporter_IncludeBodyTrueWithoutFuselage_KeepsHasBodyFalseAndIgnoreBodyPanelsTrue()
+    {
+        var airfoil = CreateNaca0012Airfoil("NACA0012");
+        var project = CreateTwoTailProject("NoFuselagePlane", airfoil, hTailZ: 5.0, vTailZ: 15.0);
+        var exportDir = Path.Combine(_tempDir, "xflr5_no_fuselage");
+
+        var result = Xflr5Exporter.ExportPackage(
+            project,
+            exportDir,
+            new Xflr5ExportOptions(IncludeBody: true));
+
+        var planeDoc = XDocument.Load(result.PlaneXmlPath);
+        var planeElem = planeDoc.Root!.Element("Plane")!;
+        Assert.Equal("false", planeElem.Element("has_body")!.Value);
+        Assert.Null(planeElem.Element("body"));
+
+        foreach (var polarPath in result.PolarXmlPaths)
+        {
+            var polarDoc = XDocument.Load(polarPath);
+            var polarElem = polarDoc.Root!.Element("Polar")!;
+            Assert.Equal("true", polarElem.Element("Ignore_Body_Panels")!.Value);
+        }
+
+        Assert.Contains(result.Warnings, w => w.Contains("no FuselagePart", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Flow5Exporter_MassComponentsAndDihedralWing_OutputsComponentsAndDevelopedSpanY()
+    {
+        var airfoil = CreateNaca0012Airfoil("NACA0012");
+        const double dihedralDeg = 30.0;
+
+        var mainWing = new WingPart
+        {
+            Name = "DihedralWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            Origin = new Point3D(100.0, 0.0, 20.0),
+            Sections =
+            [
+                new WingSection(0.0, 200.0, 0.0, DihedralDeg: dihedralDeg, AirfoilId: airfoil.Id),
+                new WingSection(500.0, 140.0, 20.0, DihedralDeg: dihedralDeg, AirfoilId: airfoil.Id)
+            ]
+        };
+
+        var project = PlaneProject.CreateNew("Flow5ComponentsAndDihedral") with
+        {
+            Airfoils = [airfoil],
+            Parts = [mainWing]
+        };
+
+        var yaml = Flow5Exporter.BuildDesignYaml(
+            project,
+            new Flow5ExportOptions(
+                TotalMassKg: 0.2,
+                MassComponents:
+                [
+                    new Flow5MassComponent("Motor", 0.019, [0.05, 0.0, 0.0]),
+                    new Flow5MassComponent("Battery", 0.030, [0.12, 0.0, -0.01])
+                ]));
+
+        Assert.Contains("mass:\n  components:\n    - tag: Motor\n      mass: 0.019\n      at: [0.05, 0.0, 0.0]", yaml, StringComparison.Ordinal);
+        Assert.Contains("    - tag: Battery\n      mass: 0.03\n      at: [0.12, 0.0, -0.01]", yaml, StringComparison.Ordinal);
+
+        var expectedDevelopedYM = Math.Round(0.5 / Math.Cos(dihedralDeg * Math.PI / 180.0), 6)
+            .ToString("0.0#####", CultureInfo.InvariantCulture);
+        Assert.Contains($"y: {expectedDevelopedYM}", yaml, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AeroPreflightChecker_NonAsciiPartNameAndDuplicateAirfoilNames_ReportExpectedIssues()
+    {
+        var foil1 = CreateNaca0012Airfoil("NACA0012");
+        var foil2 = CreateNaca0012Airfoil("NACA0012");
+        var outDir = Path.Combine(_tempDir, "preflight_parts");
+
+        var nonAsciiPartProject = PlaneProject.CreateNew("ValidProject") with
+        {
+            Airfoils = [foil1],
+            Parts =
+            [
+                new WingPart
+                {
+                    Name = "主翼",
+                    Kind = PartKind.MainWing,
+                    Role = PartRole.MainWing,
+                    Symmetry = true,
+                    Sections =
+                    [
+                        new WingSection(0.0, 200.0, 0.0, AirfoilId: foil1.Id),
+                        new WingSection(500.0, 140.0, 15.0, AirfoilId: foil1.Id)
+                    ]
+                }
+            ]
+        };
+
+        var nonAsciiResult = AeroPreflightChecker.Check(nonAsciiPartProject, outDir);
+        Assert.False(nonAsciiResult.CanExport);
+        Assert.Contains(
+            nonAsciiResult.Issues,
+            i => i.Severity == PreflightSeverity.Error && i.Code == "NON_ASCII_PATH_OR_NAME");
+
+        var duplicateFoilProject = CreateTwoTailProject("DuplicateFoilPlane", foil1, hTailZ: 0.0, vTailZ: 10.0) with
+        {
+            Airfoils = [foil1, foil2]
+        };
+
+        var dupResult = AeroPreflightChecker.Check(duplicateFoilProject, outDir);
+        Assert.True(dupResult.CanExport);
+        var dupIssue = Assert.Single(dupResult.Issues);
+        Assert.Equal(PreflightSeverity.Warning, dupIssue.Severity);
+        Assert.Equal("DUPLICATE_AIRFOIL_NAME", dupIssue.Code);
+    }
+
+    private static PlaneProject CreateTwoTailProject(string name, AirfoilData airfoil, double hTailZ, double vTailZ) =>
+        PlaneProject.CreateNew(name) with
+        {
+            Airfoils = [airfoil],
+            Parts =
+            [
+                new WingPart
+                {
+                    Name = "MainWing",
+                    Kind = PartKind.MainWing,
+                    Role = PartRole.MainWing,
+                    Symmetry = true,
+                    Origin = new Point3D(100.0, 0.0, 0.0),
+                    Sections =
+                    [
+                        new WingSection(0.0, 200.0, 0.0, AirfoilId: airfoil.Id),
+                        new WingSection(500.0, 140.0, 15.0, AirfoilId: airfoil.Id)
+                    ]
+                },
+                new WingPart
+                {
+                    Name = "HTail",
+                    Kind = PartKind.HTail,
+                    Role = PartRole.HorizontalTail,
+                    Symmetry = true,
+                    Origin = new Point3D(550.0, 0.0, hTailZ),
+                    Sections =
+                    [
+                        new WingSection(0.0, 100.0, 0.0, AirfoilId: airfoil.Id),
+                        new WingSection(170.0, 60.0, 10.0, AirfoilId: airfoil.Id)
+                    ]
+                },
+                new WingPart
+                {
+                    Name = "VTail",
+                    Kind = PartKind.VTail,
+                    Role = PartRole.VerticalTail,
+                    Symmetry = false,
+                    Origin = new Point3D(550.0, 0.0, vTailZ),
+                    Sections =
+                    [
+                        new WingSection(0.0, 110.0, 0.0, AirfoilId: airfoil.Id),
+                        new WingSection(120.0, 60.0, 15.0, AirfoilId: airfoil.Id)
+                    ]
+                }
+            ]
+        };
+
+    private static AirfoilData CreateNaca0012Airfoil(string name)
+    {
+        const int halfSamples = 32;
+        const double t = 0.12;
+        var points = new List<Point2D>(halfSamples * 2 + 1);
+
+        static double HalfThickness(double x, double thickness)
+        {
+            var xc = Math.Clamp(x, 0.0, 1.0);
+            return 5.0 * thickness * (0.2969 * Math.Sqrt(xc)
+                - 0.1260 * xc
+                - 0.3516 * xc * xc
+                + 0.2843 * xc * xc * xc
+                - 0.1036 * xc * xc * xc * xc);
+        }
+
+        for (var i = 0; i <= halfSamples; i++)
+        {
+            var beta = Math.PI * i / halfSamples;
+            var x = 0.5 * (1.0 + Math.Cos(beta));
+            points.Add(new Point2D(x, HalfThickness(x, t)));
+        }
+
+        for (var i = 1; i <= halfSamples; i++)
+        {
+            var beta = Math.PI * i / halfSamples;
+            var x = 0.5 * (1.0 - Math.Cos(beta));
+            points.Add(new Point2D(x, -HalfThickness(x, t)));
+        }
+
+        return new AirfoilData(
+            Id: Guid.NewGuid(),
+            Name: name,
+            OriginalFormat: AirfoilFormat.Naca4,
+            Points: points,
+            TrailingEdgeGap: 0.0);
+    }
+
+    [Fact]
+    public void WingWithoutAirfoil_UsesWingPlateThicknessForVolumeAndWeight()
+    {
+        var wing3mm = new WingPart
+        {
+            Name = "PlateWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            PlateThicknessMm = 3.0,
+            Sections =
+            [
+                new WingSection(0.0, 200.0, 0.0),
+                new WingSection(300.0, 100.0, 20.0)
+            ]
+        };
+
+        var project3mm = PlaneProject.CreateNew("FlatPlateTest") with
+        {
+            Parts = [wing3mm]
+        };
+
+        var result3mm = WeightAndInertiaCalculator.Calculate(
+            project3mm,
+            new WeightCalculationOptions(UseStandardElectronicsPresets: false));
+
+        // 片翼面積 = 0.5 * (200 + 100) * 300 = 45,000 mm^2、両翼 = 90,000 mm^2
+        // 厚さ 3 mm => 体積 = 270,000 mm^3 = 270 cm^3
+        Assert.True(wing3mm.IsFlatPlate);
+        Assert.Equal(270.0, result3mm.Rows[0].VolumeCm3!.Value, precision: 6);
+        Assert.Equal(270.0 * project3mm.WeightSettings.FoamDensityGPerCm3, result3mm.WingFoamMassGrams, precision: 6);
+
+        var project5mm = PartDimensionEditor.SetWingAirfoilAndPlateThickness(
+            project3mm,
+            wing3mm.Id,
+            airfoilId: null,
+            plateThicknessMm: 5.0);
+
+        var result5mm = WeightAndInertiaCalculator.Calculate(
+            project5mm,
+            new WeightCalculationOptions(UseStandardElectronicsPresets: false));
+
+        // 厚さ 5 mm => 体積 = 450 cm^3
+        Assert.Equal(450.0, result5mm.Rows[0].VolumeCm3!.Value, precision: 6);
+    }
+}

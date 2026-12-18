@@ -1,0 +1,24 @@
+# 除外対象メモ・内部仕様書
+hoge.txt
+SPEC.md
+
+# .NET ビルド・パブリッシュ成果物
+bin/
+obj/
+dist/
+TestResults/
+*.exe
+*.dll
+*.pdb
+
+# IDE・OS 一時ファイル
+.vs/
+*.user
+*.suo
+*.tmp
+.DS_Store
+Thumbs.db
+
+# プロジェクト作業用ロック・履歴
+*.pdes.history/
+*.lock
