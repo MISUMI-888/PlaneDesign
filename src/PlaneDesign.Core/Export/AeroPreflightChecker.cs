@@ -35,6 +35,7 @@ public static class AeroPreflightChecker
         CheckAirfoilWindingAndValidity(project, issues);
         CheckDuplicateAirfoilNames(project, issues);
         CheckZeroChordSections(project, issues);
+        CheckFlatPlateSections(project, issues);
         CheckPolarReynoldsCollisions(polarReynoldsNumbers, issues);
         CheckTailZOverlap(project, issues);
 
@@ -164,6 +165,30 @@ public static class AeroPreflightChecker
                         $"Wing '{wing.Name}' section at span={section.SpanPositionMm:F1} mm has non-positive chord ({section.ChordMm:F3} mm), which can cause VLM/flow5 failures."));
                 }
             }
+        }
+    }
+
+    private static void CheckFlatPlateSections(PlaneProject project, List<PreflightIssue> issues)
+    {
+        foreach (var wing in project.Parts.OfType<WingPart>())
+        {
+            var plateSections = wing.Sections
+                .Where(static section => !section.AirfoilId.HasValue)
+                .ToArray();
+            if (plateSections.Length == 0)
+            {
+                continue;
+            }
+
+            var thicknessMm = wing.EffectivePlateThicknessMm;
+            var referenceChordMm = Math.Max(plateSections[0].ChordMm, 1.0);
+            var thicknessRatio = Math.Clamp(thicknessMm / referenceChordMm, 0.005, 0.12);
+            var ratioText = thicknessRatio.ToString("P1", CultureInfo.InvariantCulture);
+
+            issues.Add(new PreflightIssue(
+                PreflightSeverity.Warning,
+                "FLAT_PLATE_AUTO_AIRFOIL",
+                $"Wing '{wing.Name}' has {plateSections.Length} section(s) without AirfoilId (flat plate); exporters will auto-synthesize a symmetric thin airfoil (t/c approx {ratioText}, NACA 4-digit, Selig CCW) from plate thickness {thicknessMm:F2} mm / chord {referenceChordMm:F1} mm."));
         }
     }
 

@@ -1,0 +1,257 @@
+{
+  "schemaVersion": 1,
+  "projectId": "c41437af-62e4-4747-a530-11c8c0b2547e",
+  "revision": 1,
+  "name": "Untitled",
+  "updatedAtUtc": "2026-12-20T14:57:55.2038012+00:00",
+  "parts": [
+    {
+      "partType": "fuselage",
+      "centerlineZ": [],
+      "widthProfile": [],
+      "topProfile": [],
+      "bottomProfile": [],
+      "stations": [
+        {
+          "xMm": 0,
+          "preset": "Trapezoid",
+          "widthMm": 50,
+          "topHeightMm": 40,
+          "bottomHeightMm": 0,
+          "cornerRadiusMm": 0,
+          "topWidthRatio": 1,
+          "interpolation": "Linear",
+          "customContour": null
+        },
+        {
+          "xMm": 150,
+          "preset": "Trapezoid",
+          "widthMm": 50,
+          "topHeightMm": 40,
+          "bottomHeightMm": 0,
+          "cornerRadiusMm": 6,
+          "topWidthRatio": 1,
+          "interpolation": "Linear",
+          "customContour": null
+        },
+        {
+          "xMm": 158,
+          "preset": "Ellipse",
+          "widthMm": 6,
+          "topHeightMm": 4,
+          "bottomHeightMm": 12,
+          "cornerRadiusMm": 0,
+          "topWidthRatio": 1,
+          "interpolation": "Linear",
+          "customContour": null
+        }
+      ],
+      "hollowZones": [],
+      "filletConfig": {
+        "extensionTabWidthMm": 8,
+        "extensionTabLengthMm": 8,
+        "outerTabCornerRadiusMm": 0
+      },
+      "id": "0f515dc4-af4e-44c8-9a8c-cfef39131989",
+      "name": "\u80F4\u4F53",
+      "kind": "Fuselage",
+      "role": "Fuselage",
+      "symmetry": true,
+      "origin": {
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "isFinite": true
+      }
+    },
+    {
+      "partType": "wing",
+      "sections": [
+        {
+          "spanPositionMm": 9,
+          "chordMm": 93,
+          "xOffsetMm": 22,
+          "dihedralDeg": 5.7938735794805565,
+          "incidenceDeg": 2,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        },
+        {
+          "spanPositionMm": 244,
+          "chordMm": 39,
+          "xOffsetMm": 22,
+          "dihedralDeg": 5.7938735794805565,
+          "incidenceDeg": 2,
+          "washoutDeg": 1,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        }
+      ],
+      "spanEditMode": "ProjectedSpan",
+      "wingFillet": null,
+      "plateThicknessMm": 3,
+      "id": "25ecba1f-c041-4fe9-abf2-0c96dd19450a",
+      "name": "\u4E3B\u7FFC",
+      "kind": "MainWing",
+      "role": "MainWing",
+      "symmetry": true,
+      "origin": {
+        "x": 0,
+        "y": 0,
+        "z": 25,
+        "isFinite": true
+      }
+    },
+    {
+      "partType": "fuselage",
+      "centerlineZ": [],
+      "widthProfile": [],
+      "topProfile": [],
+      "bottomProfile": [],
+      "stations": [
+        {
+          "xMm": 0,
+          "preset": "Ellipse",
+          "widthMm": 24,
+          "topHeightMm": 12,
+          "bottomHeightMm": 12,
+          "cornerRadiusMm": 0,
+          "topWidthRatio": 1,
+          "interpolation": "Linear",
+          "customContour": null
+        },
+        {
+          "xMm": 180,
+          "preset": "Circle",
+          "widthMm": 20,
+          "topHeightMm": 10,
+          "bottomHeightMm": 10,
+          "cornerRadiusMm": 0,
+          "topWidthRatio": 1,
+          "interpolation": "Linear",
+          "customContour": null
+        }
+      ],
+      "hollowZones": [],
+      "filletConfig": {
+        "extensionTabWidthMm": 8,
+        "extensionTabLengthMm": 8,
+        "outerTabCornerRadiusMm": 0
+      },
+      "id": "ab78afa1-82b2-4a7d-a052-048f7a874898",
+      "name": "\u30CA\u30BB\u30EB / \u30D6\u30FC\u30E0",
+      "kind": "Fuselage",
+      "role": "Auxiliary",
+      "symmetry": true,
+      "origin": {
+        "x": 60,
+        "y": 150,
+        "z": 40,
+        "isFinite": true
+      }
+    },
+    {
+      "partType": "wing",
+      "sections": [
+        {
+          "spanPositionMm": 5,
+          "chordMm": 45,
+          "xOffsetMm": -165,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        },
+        {
+          "spanPositionMm": 217,
+          "chordMm": 40,
+          "xOffsetMm": -162,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        }
+      ],
+      "spanEditMode": "ProjectedSpan",
+      "wingFillet": null,
+      "plateThicknessMm": 3,
+      "id": "d4e633a2-5903-41c1-bfde-6e9b8534a157",
+      "name": "\u6C34\u5E73\u5C3E\u7FFC",
+      "kind": "HTail",
+      "role": "HorizontalTail",
+      "symmetry": true,
+      "origin": {
+        "x": 360,
+        "y": 0,
+        "z": 35,
+        "isFinite": true
+      }
+    },
+    {
+      "partType": "wing",
+      "sections": [
+        {
+          "spanPositionMm": 22,
+          "chordMm": 62,
+          "xOffsetMm": -163,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        },
+        {
+          "spanPositionMm": 113,
+          "chordMm": 46,
+          "xOffsetMm": -144,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        }
+      ],
+      "spanEditMode": "ProjectedSpan",
+      "wingFillet": null,
+      "plateThicknessMm": 3,
+      "id": "b1c84af7-7943-4f47-a421-61277e43eae0",
+      "name": "\u53CC\u5C3E\u7FFC",
+      "kind": "VTail",
+      "role": "VerticalTail",
+      "symmetry": true,
+      "origin": {
+        "x": 365,
+        "y": 150,
+        "z": 12,
+        "isFinite": true
+      }
+    }
+  ],
+  "airfoils": [],
+  "aeroSettings": {
+    "temperatureC": 20,
+    "pressureHpa": 1013.25,
+    "densityOverrideKgM3": null,
+    "kinematicViscosityOverrideM2S": null,
+    "assumedSpeedOverrideMs": null
+  },
+  "weightSettings": {
+    "foamDensityGPerCm3": 0.0104,
+    "isMultiEngine": false,
+    "isAutonomous": false,
+    "customItems": null,
+    "propulsionLayout": "Single"
+  },
+  "aeroEdgeMapping": null,
+  "polarReynolds": null,
+  "notes": ""
+}

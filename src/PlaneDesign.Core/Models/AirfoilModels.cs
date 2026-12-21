@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Globalization;
 using System.Text.Json.Serialization;
 
@@ -16,14 +17,38 @@ public enum AirfoilFormat
 /// プロジェクトファイル (.pdes.json) 内に埋め込まれる正規化済み翼型データ。
 /// 座標は常に Selig 反時計回り (TE -> 上面 -> LE -> 下面 -> TE) で保持する。
 /// </summary>
-public sealed record AirfoilData(
-    Guid Id,
-    string Name,
-    AirfoilFormat OriginalFormat,
-    IReadOnlyList<Point2D> Points,
-    double TrailingEdgeGap,
-    string? SourcePath = null)
+public sealed record AirfoilData
 {
+    public AirfoilData(
+        Guid Id,
+        string Name,
+        AirfoilFormat OriginalFormat,
+        IReadOnlyList<Point2D> Points,
+        double TrailingEdgeGap,
+        string? SourcePath = null)
+    {
+        this.Id = Id;
+        this.Name = Name;
+        this.OriginalFormat = OriginalFormat;
+        _points = Points is null ? null! : ImmutableArray.CreateRange(Points);
+        this.TrailingEdgeGap = TrailingEdgeGap;
+        this.SourcePath = SourcePath;
+    }
+
+    public Guid Id { get; init; }
+    public string Name { get; init; }
+    public AirfoilFormat OriginalFormat { get; init; }
+
+    private IReadOnlyList<Point2D> _points;
+    public IReadOnlyList<Point2D> Points
+    {
+        get => _points;
+        init => _points = value is null ? null! : ImmutableArray.CreateRange(value);
+    }
+
+    public double TrailingEdgeGap { get; init; }
+    public string? SourcePath { get; init; }
+
     public void Validate()
     {
         if (Id == Guid.Empty)
@@ -62,9 +87,23 @@ public sealed record AirfoilData(
     }
 }
 
-public sealed record AirfoilImportResult(
-    AirfoilData Airfoil,
-    IReadOnlyList<string> Warnings);
+public sealed record AirfoilImportResult
+{
+    public AirfoilImportResult(AirfoilData Airfoil, IReadOnlyList<string> Warnings)
+    {
+        this.Airfoil = Airfoil;
+        _warnings = Warnings is null ? null! : ImmutableArray.CreateRange(Warnings);
+    }
+
+    public AirfoilData Airfoil { get; init; }
+
+    private IReadOnlyList<string> _warnings;
+    public IReadOnlyList<string> Warnings
+    {
+        get => _warnings;
+        init => _warnings = value is null ? null! : ImmutableArray.CreateRange(value);
+    }
+}
 
 public static class AirfoilParser
 {

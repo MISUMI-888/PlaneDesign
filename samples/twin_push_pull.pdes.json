@@ -1,0 +1,375 @@
+{
+  "schemaVersion": 1,
+  "projectId": "f6b826f4-6673-4d16-a587-50615ef0d277",
+  "revision": 1,
+  "name": "TwinPushPullSample",
+  "updatedAtUtc": "2026-12-20T08:54:53.8757486+00:00",
+  "parts": [
+    {
+      "partType": "fuselage",
+      "centerlineZ": [],
+      "widthProfile": [],
+      "topProfile": [],
+      "bottomProfile": [],
+      "stations": [
+        {
+          "xMm": 0,
+          "preset": "Ellipse",
+          "widthMm": 36,
+          "topHeightMm": 20,
+          "bottomHeightMm": 16,
+          "cornerRadiusMm": 0,
+          "topWidthRatio": 1,
+          "interpolation": "Linear",
+          "customContour": null
+        },
+        {
+          "xMm": 180,
+          "preset": "RoundedRectangle",
+          "widthMm": 60,
+          "topHeightMm": 32,
+          "bottomHeightMm": 24,
+          "cornerRadiusMm": 5,
+          "topWidthRatio": 1,
+          "interpolation": "Linear",
+          "customContour": null
+        },
+        {
+          "xMm": 420,
+          "preset": "Ellipse",
+          "widthMm": 24,
+          "topHeightMm": 16,
+          "bottomHeightMm": 12,
+          "cornerRadiusMm": 0,
+          "topWidthRatio": 1,
+          "interpolation": "Linear",
+          "customContour": null
+        }
+      ],
+      "hollowZones": [],
+      "filletConfig": {
+        "extensionTabWidthMm": 8,
+        "extensionTabLengthMm": 8,
+        "outerTabCornerRadiusMm": 0
+      },
+      "id": "bae48a8b-81b8-4dc1-80f4-5c4108454f1d",
+      "name": "Fuselage",
+      "kind": "Fuselage",
+      "role": "Fuselage",
+      "symmetry": true,
+      "origin": {
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "isFinite": true
+      }
+    },
+    {
+      "partType": "wing",
+      "sections": [
+        {
+          "spanPositionMm": 0,
+          "chordMm": 160,
+          "xOffsetMm": 100,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        },
+        {
+          "spanPositionMm": 350,
+          "chordMm": 110,
+          "xOffsetMm": 120,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        }
+      ],
+      "spanEditMode": "ProjectedSpan",
+      "wingFillet": null,
+      "plateThicknessMm": 3,
+      "id": "8a954eb5-bfc7-49d6-b60d-7231feab2c35",
+      "name": "MainWing",
+      "kind": "MainWing",
+      "role": "MainWing",
+      "symmetry": true,
+      "origin": {
+        "x": 0,
+        "y": 0,
+        "z": 22,
+        "isFinite": true
+      }
+    },
+    {
+      "partType": "wing",
+      "sections": [
+        {
+          "spanPositionMm": 0,
+          "chordMm": 65,
+          "xOffsetMm": 0,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        },
+        {
+          "spanPositionMm": 110,
+          "chordMm": 45,
+          "xOffsetMm": 10,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        }
+      ],
+      "spanEditMode": "ProjectedSpan",
+      "wingFillet": null,
+      "plateThicknessMm": 3,
+      "id": "d652add2-15d9-4c68-b5f5-63acdfcb29a5",
+      "name": "HTail",
+      "kind": "HTail",
+      "role": "HorizontalTail",
+      "symmetry": true,
+      "origin": {
+        "x": 370,
+        "y": 0,
+        "z": 10,
+        "isFinite": true
+      }
+    },
+    {
+      "partType": "wing",
+      "sections": [
+        {
+          "spanPositionMm": 0,
+          "chordMm": 75,
+          "xOffsetMm": 0,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        },
+        {
+          "spanPositionMm": 90,
+          "chordMm": 45,
+          "xOffsetMm": 15,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        }
+      ],
+      "spanEditMode": "ProjectedSpan",
+      "wingFillet": null,
+      "plateThicknessMm": 3,
+      "id": "44f0233c-b904-4678-b899-28677d4eaa3c",
+      "name": "VTail",
+      "kind": "VTail",
+      "role": "VerticalTail",
+      "symmetry": false,
+      "origin": {
+        "x": 370,
+        "y": 0,
+        "z": 10,
+        "isFinite": true
+      }
+    }
+  ],
+  "airfoils": [],
+  "aeroSettings": {
+    "temperatureC": 20,
+    "pressureHpa": 1013.25,
+    "densityOverrideKgM3": null,
+    "kinematicViscosityOverrideM2S": null,
+    "assumedSpeedOverrideMs": null
+  },
+  "weightSettings": {
+    "foamDensityGPerCm3": 0.0104,
+    "isMultiEngine": true,
+    "isAutonomous": false,
+    "customItems": [
+      {
+        "id": "73a48b13-039d-4b2e-a175-58ff9ddd1b94",
+        "name": "Motor (Front)",
+        "category": "Electronics",
+        "massGrams": 19,
+        "quantity": 1,
+        "centerOfGravityMm": {
+          "x": 20,
+          "y": 0,
+          "z": 0,
+          "isFinite": true
+        },
+        "minMassGrams": 18,
+        "maxMassGrams": 20
+      },
+      {
+        "id": "568e53df-9150-4797-b7b6-f9232a0bf7af",
+        "name": "Motor (Rear)",
+        "category": "Electronics",
+        "massGrams": 19,
+        "quantity": 1,
+        "centerOfGravityMm": {
+          "x": 420,
+          "y": 0,
+          "z": 0,
+          "isFinite": true
+        },
+        "minMassGrams": 18,
+        "maxMassGrams": 20
+      },
+      {
+        "id": "0a997080-61df-4178-9973-ea1d569ca137",
+        "name": "ESC (Front)",
+        "category": "Electronics",
+        "massGrams": 18,
+        "quantity": 1,
+        "centerOfGravityMm": {
+          "x": 45,
+          "y": 0,
+          "z": 0,
+          "isFinite": true
+        },
+        "minMassGrams": 16,
+        "maxMassGrams": 20
+      },
+      {
+        "id": "faf07fac-bf9a-4aae-9b79-abfd597896b0",
+        "name": "ESC (Rear)",
+        "category": "Electronics",
+        "massGrams": 18,
+        "quantity": 1,
+        "centerOfGravityMm": {
+          "x": 395,
+          "y": 0,
+          "z": 0,
+          "isFinite": true
+        },
+        "minMassGrams": 16,
+        "maxMassGrams": 20
+      },
+      {
+        "id": "79d2b157-0874-4311-a869-e50209a0317c",
+        "name": "Propeller (Front)",
+        "category": "Electronics",
+        "massGrams": 3,
+        "quantity": 1,
+        "centerOfGravityMm": {
+          "x": 5,
+          "y": 0,
+          "z": 0,
+          "isFinite": true
+        },
+        "minMassGrams": 3,
+        "maxMassGrams": 3
+      },
+      {
+        "id": "744e7ee2-11eb-47c6-98e3-9084e36fe472",
+        "name": "Propeller (Rear)",
+        "category": "Electronics",
+        "massGrams": 3,
+        "quantity": 1,
+        "centerOfGravityMm": {
+          "x": 435,
+          "y": 0,
+          "z": 0,
+          "isFinite": true
+        },
+        "minMassGrams": 3,
+        "maxMassGrams": 3
+      },
+      {
+        "id": "0298201b-2bdc-4313-b2dc-ce65ee36ab42",
+        "name": "2S LiPo Battery",
+        "category": "Electronics",
+        "massGrams": 30,
+        "quantity": 1,
+        "centerOfGravityMm": {
+          "x": 160,
+          "y": 0,
+          "z": 0,
+          "isFinite": true
+        },
+        "minMassGrams": 20,
+        "maxMassGrams": 40
+      },
+      {
+        "id": "892b24ac-7f7c-4386-a940-9e543019dda8",
+        "name": "Micro Servo (Light)",
+        "category": "Electronics",
+        "massGrams": 2.2,
+        "quantity": 2,
+        "centerOfGravityMm": {
+          "x": 160,
+          "y": 0,
+          "z": 0,
+          "isFinite": true
+        },
+        "minMassGrams": 2.2,
+        "maxMassGrams": 2.2
+      },
+      {
+        "id": "01eb055b-47cc-4b79-a46c-5c6afbaea842",
+        "name": "Micro Servo (Strong)",
+        "category": "Electronics",
+        "massGrams": 3.85,
+        "quantity": 1,
+        "centerOfGravityMm": {
+          "x": 160,
+          "y": 0,
+          "z": 0,
+          "isFinite": true
+        },
+        "minMassGrams": 3.7,
+        "maxMassGrams": 4
+      },
+      {
+        "id": "4371006d-e88b-4b6a-aceb-71f7f6fae604",
+        "name": "Receiver",
+        "category": "Electronics",
+        "massGrams": 6,
+        "quantity": 1,
+        "centerOfGravityMm": {
+          "x": 160,
+          "y": 0,
+          "z": 0,
+          "isFinite": true
+        },
+        "minMassGrams": 6,
+        "maxMassGrams": 6
+      },
+      {
+        "id": "e8b192de-1087-4ccd-a563-c31897be498f",
+        "name": "Wiring Harness (Twin)",
+        "category": "Electronics",
+        "massGrams": 18,
+        "quantity": 1,
+        "centerOfGravityMm": {
+          "x": 160,
+          "y": 0,
+          "z": 0,
+          "isFinite": true
+        },
+        "minMassGrams": 15,
+        "maxMassGrams": 22
+      }
+    ],
+    "propulsionLayout": "TwinPushPull"
+  },
+  "aeroEdgeMapping": null,
+  "polarReynolds": null,
+  "notes": ""
+}

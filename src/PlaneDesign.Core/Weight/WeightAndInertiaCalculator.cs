@@ -256,10 +256,10 @@ public static class WeightAndInertiaCalculator
 
         if (options.UseStandardElectronicsPresets && !hasCustomElectronics)
         {
-            if (project.WeightSettings.IsMultiEngine || project.WeightSettings.IsAutonomous)
+            if (project.WeightSettings.EffectiveIsMultiEngine || project.WeightSettings.IsAutonomous)
             {
                 var reasons = new List<string>(2);
-                if (project.WeightSettings.IsMultiEngine)
+                if (project.WeightSettings.EffectiveIsMultiEngine)
                 {
                     reasons.Add("双発以上");
                 }
@@ -681,28 +681,43 @@ public static class WeightAndInertiaCalculator
             fuselage.Origin.Y + cgLocalY,
             fuselage.Origin.Z + cgLocalZ);
 
-        var elements = new List<MassElement>(1);
+        var isMirrored = fuselage.Symmetry && Math.Abs(fuselage.Origin.Y) > 1e-6;
+        var elements = new List<MassElement>(isMirrored ? 2 : 1);
         if (massGrams > MassEpsilon)
         {
+            var localIxx = massGrams * (varY + varZ);
+            var localIyy = massGrams * (varX + varZ);
+            var localIzz = massGrams * (varX + varY);
+            var localIxz = massGrams * covXZ;
             elements.Add(new MassElement(
                 MassGrams: massGrams,
                 CgMm: cgMm,
-                LocalIxxMm2G: massGrams * (varY + varZ),
-                LocalIyyMm2G: massGrams * (varX + varZ),
-                LocalIzzMm2G: massGrams * (varX + varY),
-                LocalIxzMm2G: massGrams * covXZ));
+                LocalIxxMm2G: localIxx,
+                LocalIyyMm2G: localIyy,
+                LocalIzzMm2G: localIzz,
+                LocalIxzMm2G: localIxz));
+            if (isMirrored)
+            {
+                elements.Add(new MassElement(
+                    MassGrams: massGrams,
+                    CgMm: new Point3D(cgMm.X, -cgMm.Y, cgMm.Z),
+                    LocalIxxMm2G: localIxx,
+                    LocalIyyMm2G: localIyy,
+                    LocalIzzMm2G: localIzz,
+                    LocalIxzMm2G: localIxz));
+            }
         }
 
         var row = new WeightBreakdownRow(
             Name: fuselage.Name,
             Category: FuselageFoamCategory,
-            VolumeCm3: volumeCm3,
+            VolumeCm3: isMirrored ? volumeCm3 * 2.0 : volumeCm3,
             UnitMassGrams: massGrams,
-            Quantity: 1,
-            SubtotalGrams: massGrams,
-            MinSubtotalGrams: massGrams,
-            MaxSubtotalGrams: massGrams,
-            CenterOfGravityMm: cgMm,
+            Quantity: isMirrored ? 2 : 1,
+            SubtotalGrams: isMirrored ? massGrams * 2.0 : massGrams,
+            MinSubtotalGrams: isMirrored ? massGrams * 2.0 : massGrams,
+            MaxSubtotalGrams: isMirrored ? massGrams * 2.0 : massGrams,
+            CenterOfGravityMm: isMirrored ? new Point3D(cgMm.X, 0.0, cgMm.Z) : cgMm,
             IsEstimatedRange: false);
 
         return (row, elements);
@@ -1009,8 +1024,16 @@ public static class WeightAndInertiaCalculator
         return new InertiaTensorMm2G(ixx, iyy, izz, ixz);
     }
 
-    private static bool IsElectronicsCategory(string category)
+    /// <summary>
+    /// 重量内訳のカテゴリが電装品（Electronics / メカ類 / メカ）かどうかを判定する。
+    /// </summary>
+    public static bool IsElectronicsCategory(string? category)
     {
+        if (string.IsNullOrWhiteSpace(category))
+        {
+            return false;
+        }
+
         var trimmed = category.Trim();
         return string.Equals(trimmed, ElectronicsCategory, StringComparison.OrdinalIgnoreCase)
             || string.Equals(trimmed, "メカ類", StringComparison.Ordinal)
@@ -1027,6 +1050,105 @@ public static class WeightAndInertiaCalculator
                 dihedralDeg,
                 $"Wing '{wingName}' section {sectionIndex} dihedral ({dihedralDeg} deg) must be within (-89.5, 89.5) deg. Use PartKind.VTail for vertical tails.");
         }
+    }
+
+    public static IReadOnlyList<WeightItem> CreateSingleEngineElectronicsTemplate(
+        Point3D motorCgMm,
+        Point3D? fuselageCgMm = null)
+    {
+        NumericGuards.EnsureFinite(motorCgMm, nameof(motorCgMm));
+        var commonCg = fuselageCgMm ?? Point3D.Zero;
+        NumericGuards.EnsureFinite(commonCg, nameof(fuselageCgMm));
+
+        var propCg = new Point3D(motorCgMm.X - 15.0, motorCgMm.Y, motorCgMm.Z);
+        return
+        [
+            new(Guid.NewGuid(), "Motor", ElectronicsCategory, 19.0, 1, motorCgMm, 18.0, 20.0),
+            new(Guid.NewGuid(), "ESC", ElectronicsCategory, 18.0, 1, commonCg, 16.0, 20.0),
+            new(Guid.NewGuid(), "2S LiPo Battery", ElectronicsCategory, 30.0, 1, commonCg, 20.0, 40.0),
+            new(Guid.NewGuid(), "Micro Servo (Light)", ElectronicsCategory, 2.2, 2, commonCg, 2.2, 2.2),
+            new(Guid.NewGuid(), "Micro Servo (Strong)", ElectronicsCategory, 3.85, 1, commonCg, 3.7, 4.0),
+            new(Guid.NewGuid(), "Propeller", ElectronicsCategory, 3.0, 1, propCg, 3.0, 3.0),
+            new(Guid.NewGuid(), "Receiver", ElectronicsCategory, 6.0, 1, commonCg, 6.0, 6.0),
+            new(Guid.NewGuid(), "Wiring Harness", ElectronicsCategory, 12.5, 1, commonCg, 10.0, 15.0)
+        ];
+    }
+
+    public static IReadOnlyList<WeightItem> CreateTwinEngineElectronicsTemplate(
+        PropulsionLayout layout,
+        Point3D primaryMotorCgMm,
+        Point3D? secondaryMotorCgMm = null,
+        double coaxialOffsetXMm = 25.0,
+        Point3D? commonCgMm = null)
+    {
+        if (!Enum.IsDefined(layout))
+        {
+            throw new ArgumentOutOfRangeException(nameof(layout), layout, "Invalid PropulsionLayout value.");
+        }
+
+        NumericGuards.EnsureFinite(primaryMotorCgMm, nameof(primaryMotorCgMm));
+        var commonCg = commonCgMm ?? Point3D.Zero;
+        NumericGuards.EnsureFinite(commonCg, nameof(commonCgMm));
+
+        if (layout == PropulsionLayout.Single)
+        {
+            return CreateSingleEngineElectronicsTemplate(primaryMotorCgMm, commonCg);
+        }
+
+        var items = new List<WeightItem>();
+
+        switch (layout)
+        {
+            case PropulsionLayout.TwinWingMounted:
+            {
+                var absY = Math.Abs(primaryMotorCgMm.Y);
+                var leftMotor = new Point3D(primaryMotorCgMm.X, -absY, primaryMotorCgMm.Z);
+                var rightMotor = new Point3D(primaryMotorCgMm.X, absY, primaryMotorCgMm.Z);
+                items.Add(new(Guid.NewGuid(), "Motor (L)", ElectronicsCategory, 19.0, 1, leftMotor, 18.0, 20.0));
+                items.Add(new(Guid.NewGuid(), "Motor (R)", ElectronicsCategory, 19.0, 1, rightMotor, 18.0, 20.0));
+                items.Add(new(Guid.NewGuid(), "ESC (L)", ElectronicsCategory, 18.0, 1, new Point3D(leftMotor.X + 20.0, -absY, leftMotor.Z), 16.0, 20.0));
+                items.Add(new(Guid.NewGuid(), "ESC (R)", ElectronicsCategory, 18.0, 1, new Point3D(rightMotor.X + 20.0, absY, rightMotor.Z), 16.0, 20.0));
+                items.Add(new(Guid.NewGuid(), "Propeller (L)", ElectronicsCategory, 3.0, 1, new Point3D(leftMotor.X - 15.0, -absY, leftMotor.Z), 3.0, 3.0));
+                items.Add(new(Guid.NewGuid(), "Propeller (R)", ElectronicsCategory, 3.0, 1, new Point3D(rightMotor.X - 15.0, absY, rightMotor.Z), 3.0, 3.0));
+                break;
+            }
+            case PropulsionLayout.TwinPushPull:
+            {
+                var frontMotor = new Point3D(primaryMotorCgMm.X, 0.0, primaryMotorCgMm.Z);
+                var rearBase = secondaryMotorCgMm ?? new Point3D(primaryMotorCgMm.X + 400.0, 0.0, primaryMotorCgMm.Z);
+                NumericGuards.EnsureFinite(rearBase, nameof(secondaryMotorCgMm));
+                var rearMotor = new Point3D(rearBase.X, 0.0, rearBase.Z);
+                items.Add(new(Guid.NewGuid(), "Motor (Front)", ElectronicsCategory, 19.0, 1, frontMotor, 18.0, 20.0));
+                items.Add(new(Guid.NewGuid(), "Motor (Rear)", ElectronicsCategory, 19.0, 1, rearMotor, 18.0, 20.0));
+                items.Add(new(Guid.NewGuid(), "ESC (Front)", ElectronicsCategory, 18.0, 1, new Point3D(frontMotor.X + 25.0, 0.0, frontMotor.Z), 16.0, 20.0));
+                items.Add(new(Guid.NewGuid(), "ESC (Rear)", ElectronicsCategory, 18.0, 1, new Point3D(rearMotor.X - 25.0, 0.0, rearMotor.Z), 16.0, 20.0));
+                items.Add(new(Guid.NewGuid(), "Propeller (Front)", ElectronicsCategory, 3.0, 1, new Point3D(frontMotor.X - 15.0, 0.0, frontMotor.Z), 3.0, 3.0));
+                items.Add(new(Guid.NewGuid(), "Propeller (Rear)", ElectronicsCategory, 3.0, 1, new Point3D(rearMotor.X + 15.0, 0.0, rearMotor.Z), 3.0, 3.0));
+                break;
+            }
+            case PropulsionLayout.TwinCoaxial:
+            {
+                NumericGuards.EnsureFinite(coaxialOffsetXMm, nameof(coaxialOffsetXMm));
+                var frontMotor = new Point3D(primaryMotorCgMm.X, 0.0, primaryMotorCgMm.Z);
+                var rearMotor = new Point3D(primaryMotorCgMm.X + coaxialOffsetXMm, 0.0, primaryMotorCgMm.Z);
+                var escCg = new Point3D(primaryMotorCgMm.X + coaxialOffsetXMm + 25.0, 0.0, primaryMotorCgMm.Z);
+                items.Add(new(Guid.NewGuid(), "Motor (Front)", ElectronicsCategory, 19.0, 1, frontMotor, 18.0, 20.0));
+                items.Add(new(Guid.NewGuid(), "Motor (Rear)", ElectronicsCategory, 19.0, 1, rearMotor, 18.0, 20.0));
+                items.Add(new(Guid.NewGuid(), "ESC (1)", ElectronicsCategory, 18.0, 1, escCg, 16.0, 20.0));
+                items.Add(new(Guid.NewGuid(), "ESC (2)", ElectronicsCategory, 18.0, 1, escCg, 16.0, 20.0));
+                items.Add(new(Guid.NewGuid(), "Propeller (Front)", ElectronicsCategory, 3.0, 1, new Point3D(primaryMotorCgMm.X - 15.0, 0.0, primaryMotorCgMm.Z), 3.0, 3.0));
+                items.Add(new(Guid.NewGuid(), "Propeller (Rear)", ElectronicsCategory, 3.0, 1, new Point3D(primaryMotorCgMm.X - 15.0 + coaxialOffsetXMm, 0.0, primaryMotorCgMm.Z), 3.0, 3.0));
+                break;
+            }
+        }
+
+        items.Add(new(Guid.NewGuid(), "2S LiPo Battery", ElectronicsCategory, 30.0, 1, commonCg, 20.0, 40.0));
+        items.Add(new(Guid.NewGuid(), "Micro Servo (Light)", ElectronicsCategory, 2.2, 2, commonCg, 2.2, 2.2));
+        items.Add(new(Guid.NewGuid(), "Micro Servo (Strong)", ElectronicsCategory, 3.85, 1, commonCg, 3.7, 4.0));
+        items.Add(new(Guid.NewGuid(), "Receiver", ElectronicsCategory, 6.0, 1, commonCg, 6.0, 6.0));
+        items.Add(new(Guid.NewGuid(), "Wiring Harness (Twin)", ElectronicsCategory, 18.0, 1, commonCg, 15.0, 22.0));
+
+        return items;
     }
 
     private readonly record struct MassElement(

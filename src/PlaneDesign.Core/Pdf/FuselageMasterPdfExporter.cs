@@ -178,8 +178,15 @@ public static class FuselageMasterPdfExporter
             RenderWithShelfPacking(doc, prepared, pageSize, opts, placements);
         }
 
+        var pdfBytes = doc.BuildBytes();
+
+        if (doc.HasNonAsciiSubstitutions)
+        {
+            warnings.Add("標準フォント非対応文字（非ASCII等）が '?' に置換されました。");
+        }
+
         return new FuselageMasterPdfResult(
-            PdfBytes: doc.BuildBytes(),
+            PdfBytes: pdfBytes,
             PageSizeUsed: pageSize,
             PageCount: doc.PageCount,
             Placements: placements,

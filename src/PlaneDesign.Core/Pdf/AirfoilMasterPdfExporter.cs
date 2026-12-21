@@ -14,21 +14,27 @@ public sealed record AirfoilMasterSpec(
     int Copies = 1,
     string? CustomLabel = null,
     double LabelOffsetXMm = 0.0,
-    double LabelOffsetYMm = 0.0);
+    double LabelOffsetYMm = 0.0,
+    string? ProjectName = null,
+    string? SectionRoleLabel = null);
 
 /// <summary>
-/// 翼型マスター PDF 出力オプション (SPEC.md 5.2 節 / 機体制作前提.md 第 11 章準拠)。
-/// 用紙は常に A3 横 (420 x 297 mm)、尺度 1:1、前後余白は 20 mm 固定とする。
+/// 翼型マスター PDF 出力オプション（翼型マスター作成.html / Kawasaki Master レイアウト準拠）。
+/// 規定は A3 横 (420 x 297 mm)、尺度 1:1、前後余白 20 mm、外枠高さ 50 mm + 上端帯 1 mm、縦 12 mm 間隔中央揃え。
 /// </summary>
 public sealed record AirfoilMasterPdfOptions(
     double FrameHeightMm = 50.0,
     double TopBandHeightMm = 1.0,
     double MarginForeAftMm = 20.0,
     double PrintableMarginMm = 5.0,
-    double ItemGapMm = 8.0,
+    double ItemGapMm = 12.0,
     bool PackMultipleOnPage = true,
     double StrokeWidthMm = VectorPdfWriter.DefaultStrokeWidthMm,
-    bool ConfirmHeightOverride = false);
+    bool ConfirmHeightOverride = false,
+    PageSizeMm? PageSize = null,
+    bool AllowMarginOverride = false,
+    bool IncludeLabels = true,
+    bool IncludeScaleBar = false);
 
 /// <summary>
 /// PDF ページ上に配置された個々の翼型マスター外枠の座標情報 (単位: mm)。
@@ -53,26 +59,28 @@ public sealed record AirfoilMasterPdfResult(
     PageSizeMm PageSizeUsed,
     int PageCount,
     IReadOnlyList<PlacedAirfoilFrame> Placements,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings,
+    double? RecommendedFrameHeightMm = null);
 
 /// <summary>
-/// SPEC.md 5.2 節・機体制作前提.md 第 11 章 (Kawasaki Master.exe 同等機能) に準拠した
-/// A3 横・尺度 1:1 の翼型マスター PDF エクスポーター。
+/// 翼型マスター作成.html / Kawasaki Master 互換のレイアウトで
+/// 尺度 1:1 の翼型マスター PDF を生成するエクスポーター。
 /// </summary>
 public static class AirfoilMasterPdfExporter
 {
-    private const double StandardMainFrameHeightMm = 50.0;
-    private const double StandardTopBandHeightMm = 1.0;
-    private const double FixedForeAftMarginMm = 20.0;
+    public const double StandardMainFrameHeightMm = 50.0;
+    public const double StandardTopBandHeightMm = 1.0;
+    public const double FixedForeAftMarginMm = 20.0;
+    public const double DefaultBlockGapMm = 12.0;
+
     private const double MinEffectiveAngleDeg = -80.0;
     private const double MaxEffectiveAngleDeg = 80.0;
     private const double AngleZeroEpsilon = 1e-6;
     private const double DuplicatePointEpsilon = 1e-9;
     private const double DimensionComparisonEpsilon = 1e-6;
-    private const double DefaultLabelFontSizePt = 8.0;
-    private const double LabelWidthSafetyEmFactor = 0.72;
-    private const double LabelOffsetBelowFrameMm = 4.5;
-    private const double DefaultLabelClearanceBelowMm = 6.0;
+    private const double MinSideWarningMm = 3.0;
+    private const double DefaultLabelFontSizePt = 7.5;
+    private const double LabelOffsetBelowFrameMm = 4.2;
     private const double ScaleBarReservedHeightMm = 18.0;
 
     private sealed record PreparedMasterItem(
@@ -81,18 +89,98 @@ public static class AirfoilMasterPdfExporter
         IReadOnlyList<Point2D> RotatedPoints,
         double TeOffsetXMm,
         double FrameWidthMm,
+        double FrameHeightMm,
+        double TopBandHeightMm,
         double TotalHeightMm,
         double VerticalAlignmentMidY,
-        double OccupiedWidthMm,
-        double OccupiedHeightMm,
-        double FrameOffsetXMm,
-        double FrameOffsetFromTopMm);
+        double? RequiredFrameHeightMm);
 
-    private sealed record LayoutRow(
-        IReadOnlyList<PreparedMasterItem> Items,
-        double TotalWidthMm,
-        double MaxOccupiedHeightMm,
-        double RowTopY);
+    /// <summary>
+    /// 翼パーツの全セクションから翼型マスター仕様リストを自動構築する。
+    /// 翼型が割り当てられているセクションのみ対象とする。
+    /// </summary>
+    public static IReadOnlyList<AirfoilMasterSpec> BuildSpecsFromWing(
+        PlaneProject project,
+        WingPart wing,
+        int copiesPerSection = 1)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        ArgumentNullException.ThrowIfNull(wing);
+        if (copiesPerSection < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(copiesPerSection), copiesPerSection, "Copies must be >= 1.");
+        }
+
+        var airfoilsById = project.Airfoils.ToDictionary(static a => a.Id);
+        var specs = new List<AirfoilMasterSpec>();
+        var total = wing.Sections.Count;
+        var projectLabel = string.IsNullOrWhiteSpace(project.Name) ? "PlaneDesign" : project.Name.Trim();
+
+        for (var i = 0; i < total; i++)
+        {
+            var sec = wing.Sections[i];
+            if (!sec.AirfoilId.HasValue || !airfoilsById.TryGetValue(sec.AirfoilId.Value, out var foil))
+            {
+                continue;
+            }
+
+            var role = i == 0
+                ? "Root"
+                : i == total - 1
+                    ? "Tip"
+                    : $"Sec{i + 1}";
+
+            specs.Add(new AirfoilMasterSpec(
+                Airfoil: foil,
+                ChordMm: sec.ChordMm,
+                EffectiveAngleDeg: sec.EffectiveAngleDeg,
+                Copies: copiesPerSection,
+                ProjectName: projectLabel,
+                SectionRoleLabel: role));
+        }
+
+        return specs;
+    }
+
+    /// <summary>
+    /// 指定された断面一覧が外枠内に収まる推奨外枠高さ (mm) を算出する（全断面が規定 50 mm に収まる場合も必要高さを返す）。
+    /// </summary>
+    public static double ComputeRecommendedFrameHeightMm(
+        IReadOnlyList<AirfoilMasterSpec> specs,
+        double strokeWidthMm = VectorPdfWriter.DefaultStrokeWidthMm)
+    {
+        ArgumentNullException.ThrowIfNull(specs);
+        NumericGuards.EnsurePositive(strokeWidthMm, nameof(strokeWidthMm));
+
+        var maxSpanY = 0.0;
+        foreach (var spec in specs)
+        {
+            ValidateSpec(spec);
+            var angleRad = spec.EffectiveAngleDeg * Math.PI / 180.0;
+            var cos = Math.Cos(angleRad);
+            var sin = Math.Sin(angleRad);
+            var minY = double.PositiveInfinity;
+            var maxY = double.NegativeInfinity;
+
+            foreach (var p in spec.Airfoil.Points)
+            {
+                var sx = p.X * spec.ChordMm;
+                var sy = p.Y * spec.ChordMm;
+                var ry = -sx * sin + sy * cos;
+                if (ry < minY) minY = ry;
+                if (ry > maxY) maxY = ry;
+            }
+
+            var span = maxY - minY;
+            if (span > maxSpanY)
+            {
+                maxSpanY = span;
+            }
+        }
+
+        var clearance = Math.Max(1.0, strokeWidthMm * 2.0 + 0.5);
+        return Math.Max(StandardMainFrameHeightMm, Math.Ceiling((maxSpanY + clearance) * 10.0) / 10.0);
+    }
 
     public static AirfoilMasterPdfResult Build(
         IReadOnlyList<AirfoilMasterSpec> specs,
@@ -112,8 +200,21 @@ public static class AirfoilMasterPdfExporter
             ValidateSpec(spec);
         }
 
-        var pageSize = VectorPdfWriter.A3Landscape;
+        var pageSize = options.PageSize ?? VectorPdfWriter.A3Landscape;
         var warnings = new List<string>();
+
+        if (Math.Abs(pageSize.WidthMm - VectorPdfWriter.A3Landscape.WidthMm) > DimensionComparisonEpsilon ||
+            Math.Abs(pageSize.HeightMm - VectorPdfWriter.A3Landscape.HeightMm) > DimensionComparisonEpsilon)
+        {
+            warnings.Add(
+                $"用紙サイズが規定の A3 横 (420×297 mm) ではなく {pageSize.WidthMm:0.#}×{pageSize.HeightMm:0.#} mm に変更されています。");
+        }
+
+        if (Math.Abs(options.MarginForeAftMm - FixedForeAftMarginMm) > DimensionComparisonEpsilon)
+        {
+            warnings.Add(
+                $"前後余白が規定の {FixedForeAftMarginMm:0.#} mm ではなく {options.MarginForeAftMm:0.#} mm に変更されています。");
+        }
 
         if (Math.Abs(options.TopBandHeightMm - StandardTopBandHeightMm) > DimensionComparisonEpsilon)
         {
@@ -129,59 +230,85 @@ public static class AirfoilMasterPdfExporter
                     pageSize,
                     $"主外枠高さ FrameHeightMm ({options.FrameHeightMm:F1}mm) が規定値 {StandardMainFrameHeightMm:F1}mm と異なります。" +
                     "外枠高さの変更を確定する場合は ConfirmHeightOverride を有効にしてください。",
-                    warnings);
+                    warnings,
+                    recommendedFrameHeightMm: null);
             }
 
             warnings.Add(
-                $"主外枠高さ FrameHeightMm ({options.FrameHeightMm:F1}mm) を規定値 {StandardMainFrameHeightMm:F1}mm から変更して出力します (ConfirmHeightOverride 有効)。");
+                $"主外枠高さ FrameHeightMm ({options.FrameHeightMm:F1}mm) を規定値 {StandardMainFrameHeightMm:F1}mm から変更して出力します。");
         }
 
         var preparedSpecs = new List<PreparedMasterItem>(specs.Count);
+        double? maxRecommendedHeight = null;
 
         foreach (var spec in specs)
         {
-            var prepared = PrepareSpec(spec, options, pageSize, warnings, out var stopMessage);
+            var prepared = PrepareSpec(spec, options, pageSize, warnings, out var stopMessage, out var reqHeight);
+            if (reqHeight.HasValue && (!maxRecommendedHeight.HasValue || reqHeight.Value > maxRecommendedHeight.Value))
+            {
+                maxRecommendedHeight = reqHeight.Value;
+            }
+
             if (stopMessage is not null)
             {
-                return CreateStoppedResult(pageSize, stopMessage, warnings);
+                return CreateStoppedResult(pageSize, stopMessage, warnings, maxRecommendedHeight);
             }
 
             preparedSpecs.Add(prepared!);
         }
 
         var expandedItems = ExpandCopies(preparedSpecs);
-        var pagesLayout = options.PackMultipleOnPage
-            ? PackItemsOntoPages(expandedItems, options, pageSize)
-            : LayoutOneItemPerPage(expandedItems, options, pageSize);
+        var pages = options.PackMultipleOnPage
+            ? PaginateVerticalStack(expandedItems, options, pageSize)
+            : expandedItems.Select(static item => (IReadOnlyList<PreparedMasterItem>)[item]).ToList();
 
         var document = new VectorPdfDocument();
         var placements = new List<PlacedAirfoilFrame>(expandedItems.Count);
+        var bottomReserved = options.IncludeScaleBar ? options.PrintableMarginMm + ScaleBarReservedHeightMm : options.PrintableMarginMm;
+        var verticalCenterY = options.IncludeScaleBar
+            ? (pageSize.HeightMm - options.PrintableMarginMm + bottomReserved) * 0.5
+            : pageSize.HeightMm * 0.5;
 
-        for (var pageIndex = 0; pageIndex < pagesLayout.Count; pageIndex++)
+        for (var pageIndex = 0; pageIndex < pages.Count; pageIndex++)
         {
             var page = document.AddPage(pageSize);
-            var rows = pagesLayout[pageIndex];
+            page.SetRoundLineCapAndJoin();
+            var pageItems = pages[pageIndex];
 
-            foreach (var row in rows)
+            var sumOuter = 0.0;
+            for (var i = 0; i < pageItems.Count; i++)
             {
-                var cursorX = (pageSize.WidthMm - row.TotalWidthMm) * 0.5;
-
-                foreach (var item in row.Items)
-                {
-                    var frameLeft = cursorX + item.FrameOffsetXMm;
-                    var frameBottom = row.RowTopY - item.FrameOffsetFromTopMm - item.TotalHeightMm;
-
-                    var placement = DrawMasterItem(page, pageIndex, frameLeft, frameBottom, item, options);
-                    placements.Add(placement);
-
-                    cursorX += item.OccupiedWidthMm + options.ItemGapMm;
-                }
+                sumOuter += pageItems[i].TotalHeightMm;
             }
 
-            DrawPageScaleBar(page, options);
+            var totalSpan = sumOuter + options.ItemGapMm * Math.Max(0, pageItems.Count - 1);
+            var cursorTopY = verticalCenterY + totalSpan * 0.5;
+
+            for (var i = 0; i < pageItems.Count; i++)
+            {
+                var item = pageItems[i];
+                var frameLeft = (pageSize.WidthMm - item.FrameWidthMm) * 0.5;
+                var frameBottom = cursorTopY - item.TotalHeightMm;
+
+                var placement = DrawMasterItem(page, pageIndex, frameLeft, frameBottom, item, options);
+                placements.Add(placement);
+
+                cursorTopY = frameBottom - options.ItemGapMm;
+            }
+
+            if (options.IncludeScaleBar)
+            {
+                DrawPageScaleBar(page, options);
+            }
         }
 
         var pdfBytes = document.BuildBytes();
+
+        if (document.HasNonAsciiSubstitutions)
+        {
+            warnings.Add("標準フォント非対応文字（非ASCII等）が '?' に置換されました。");
+        }
+
         return new AirfoilMasterPdfResult(
             PdfBytes: pdfBytes,
             OutputStoppedForConfirmation: false,
@@ -189,7 +316,8 @@ public static class AirfoilMasterPdfExporter
             PageSizeUsed: pageSize,
             PageCount: document.PageCount,
             Placements: placements,
-            Warnings: warnings);
+            Warnings: warnings,
+            RecommendedFrameHeightMm: maxRecommendedHeight);
     }
 
     public static AirfoilMasterPdfResult ExportToFile(
@@ -212,7 +340,8 @@ public static class AirfoilMasterPdfExporter
     private static AirfoilMasterPdfResult CreateStoppedResult(
         PageSizeMm pageSize,
         string confirmationMessage,
-        IReadOnlyList<string> warnings) =>
+        IReadOnlyList<string> warnings,
+        double? recommendedFrameHeightMm) =>
         new(
             PdfBytes: null,
             OutputStoppedForConfirmation: true,
@@ -220,23 +349,25 @@ public static class AirfoilMasterPdfExporter
             PageSizeUsed: pageSize,
             PageCount: 0,
             Placements: [],
-            Warnings: warnings);
+            Warnings: warnings,
+            RecommendedFrameHeightMm: recommendedFrameHeightMm);
 
     private static void ValidateOptions(AirfoilMasterPdfOptions options)
     {
         NumericGuards.EnsurePositive(options.FrameHeightMm, nameof(options.FrameHeightMm));
         NumericGuards.EnsureNonNegative(options.TopBandHeightMm, nameof(options.TopBandHeightMm));
-        NumericGuards.EnsureFinite(options.MarginForeAftMm, nameof(options.MarginForeAftMm));
+        NumericGuards.EnsureNonNegative(options.MarginForeAftMm, nameof(options.MarginForeAftMm));
         NumericGuards.EnsureNonNegative(options.PrintableMarginMm, nameof(options.PrintableMarginMm));
         NumericGuards.EnsureNonNegative(options.ItemGapMm, nameof(options.ItemGapMm));
         NumericGuards.EnsurePositive(options.StrokeWidthMm, nameof(options.StrokeWidthMm));
 
-        if (Math.Abs(options.MarginForeAftMm - FixedForeAftMarginMm) > DimensionComparisonEpsilon)
+        if (!options.AllowMarginOverride &&
+            Math.Abs(options.MarginForeAftMm - FixedForeAftMarginMm) > DimensionComparisonEpsilon)
         {
             throw new ArgumentOutOfRangeException(
                 nameof(options),
                 options.MarginForeAftMm,
-                $"MarginForeAftMm must be fixed at {FixedForeAftMarginMm:F1} mm per SPEC.md 5.2 and nokolat.md.");
+                $"MarginForeAftMm は規定値 {FixedForeAftMarginMm:F1} mm です。変更する場合は AllowMarginOverride を有効にしてください。");
         }
     }
 
@@ -248,6 +379,7 @@ public static class AirfoilMasterPdfExporter
 
         NumericGuards.EnsurePositive(spec.ChordMm, nameof(spec.ChordMm));
         NumericGuards.EnsureFinite(spec.EffectiveAngleDeg, nameof(spec.EffectiveAngleDeg));
+
         if (spec.EffectiveAngleDeg < MinEffectiveAngleDeg || spec.EffectiveAngleDeg > MaxEffectiveAngleDeg)
         {
             throw new ArgumentOutOfRangeException(
@@ -270,9 +402,10 @@ public static class AirfoilMasterPdfExporter
         AirfoilMasterPdfOptions options,
         PageSizeMm pageSize,
         List<string> warnings,
-        out string? stopMessage)
+        out string? stopMessage,
+        out double? requiredFrameHeightMm)
     {
-        // 前縁 (0, 0) 中心の回転: 実効角正 = 機首上げ (時計回り: 後縁が下がる)
+        requiredFrameHeightMm = null;
         var angleRad = spec.EffectiveAngleDeg * Math.PI / 180.0;
         var cos = Math.Cos(angleRad);
         var sin = Math.Sin(angleRad);
@@ -281,13 +414,11 @@ public static class AirfoilMasterPdfExporter
         var frameWidth = teOffsetX + 2.0 * options.MarginForeAftMm;
         var totalHeight = options.FrameHeightMm + options.TopBandHeightMm;
 
-        // A3 横幅超過時は出力停止
         if (frameWidth > pageSize.WidthMm)
         {
             stopMessage =
                 $"翼型 '{spec.Airfoil.Name}' (翼弦長 {spec.ChordMm:F1}mm, 実効角 {spec.EffectiveAngleDeg:F1}deg) の外枠幅 {frameWidth:F1}mm " +
-                $"(回転後弦長 {teOffsetX:F1}mm + 前後余白 {2.0 * options.MarginForeAftMm:F1}mm) が A3 横幅 {pageSize.WidthMm:F1}mm を超えているため出力を停止しました。" +
-                "翼弦長を確認するか、分割出力をご検討ください。";
+                $"(回転後弦長 {teOffsetX:F1}mm + 前後余白 {2.0 * options.MarginForeAftMm:F1}mm) が用紙横幅 {pageSize.WidthMm:F1}mm を超えているため出力を停止しました。";
             return null;
         }
 
@@ -312,35 +443,33 @@ public static class AirfoilMasterPdfExporter
             if (ry > maxY) maxY = ry;
         }
 
-        // 回転後の翼型実座標 X 範囲が外枠 [-MarginForeAftMm, teOffsetX + MarginForeAftMm] を越える場合は停止
         if (minX < -options.MarginForeAftMm || maxX > teOffsetX + options.MarginForeAftMm)
         {
             stopMessage =
                 $"翼型 '{spec.Airfoil.Name}' (翼弦長 {spec.ChordMm:F1}mm, 実効角 {spec.EffectiveAngleDeg:F1}deg) の回転後 X 範囲 " +
-                $"[{minX:F1}, {maxX:F1}]mm が外枠範囲 [{-options.MarginForeAftMm:F1}, {teOffsetX + options.MarginForeAftMm:F1}]mm を超えているため出力を停止しました。" +
-                "実効角または翼弦長をご確認ください。";
+                $"[{minX:F1}, {maxX:F1}]mm が外枠範囲 [{-options.MarginForeAftMm:F1}, {teOffsetX + options.MarginForeAftMm:F1}]mm を超えているため出力を停止しました。";
             return null;
         }
 
-        // 高さ超過チェック
         var verticalSpan = maxY - minY;
         if (verticalSpan > options.FrameHeightMm)
         {
+            var clearance = Math.Max(1.0, options.StrokeWidthMm * 2.0 + 0.5);
+            requiredFrameHeightMm = Math.Ceiling((verticalSpan + clearance) * 10.0) / 10.0;
+
             if (!options.ConfirmHeightOverride)
             {
                 stopMessage =
                     $"翼型 '{spec.Airfoil.Name}' (翼弦長 {spec.ChordMm:F1}mm, 実効角 {spec.EffectiveAngleDeg:F1}deg) の上下幅 " +
-                    $"{verticalSpan:F1}mm が外枠高さ {options.FrameHeightMm:F1}mm を超えているため出力を停止しました。" +
-                    "外枠高さの引き上げを確認するか、ConfirmHeightOverride を有効にしてください。";
+                    $"{verticalSpan:F1}mm が外枠高さ {options.FrameHeightMm:F1}mm を超えているため出力を停止しました " +
+                    $"（推奨外枠高さ {requiredFrameHeightMm.Value:F1}mm 以上）。";
                 return null;
             }
 
             warnings.Add(
-                $"翼型 '{spec.Airfoil.Name}' (翼弦長 {spec.ChordMm:F1}mm, 実効角 {spec.EffectiveAngleDeg:F1}deg) の上下幅 " +
-                $"{verticalSpan:F1}mm が外枠高さ {options.FrameHeightMm:F1}mm を超えていますが、高さ超過確認済みのため出力を続行します。");
+                $"翼型 '{spec.Airfoil.Name}' の上下幅 {verticalSpan:F1}mm が外枠高さ {options.FrameHeightMm:F1}mm を超えています（推奨 {requiredFrameHeightMm.Value:F1}mm 以上）。");
         }
 
-        // 垂直位置合わせ (実効角 0° でも高キャンバー等で翼弦線基準では枠を突き抜ける場合は BB 中央揃えへ切替)
         double verticalAlignmentMidY;
         if (Math.Abs(spec.EffectiveAngleDeg) < AngleZeroEpsilon)
         {
@@ -354,8 +483,7 @@ public static class AirfoilMasterPdfExporter
             {
                 verticalAlignmentMidY = (minY + maxY) * 0.5;
                 warnings.Add(
-                    $"翼型 '{spec.Airfoil.Name}' (翼弦長 {spec.ChordMm:F1}mm) は実効角 0deg で翼弦線基準のままでは上下枠 (±{halfFrameHeight:F1}mm) を超えるため、" +
-                    "バウンディングボックス中心を枠高さ中央へ自動調整しました。");
+                    $"翼型 '{spec.Airfoil.Name}' は実効角 0deg で翼弦線基準のままでは上下枠 (±{halfFrameHeight:F1}mm) を超えるため、中央へ自動調整しました。");
             }
         }
         else
@@ -364,69 +492,30 @@ public static class AirfoilMasterPdfExporter
         }
 
         var label = FormatLabel(spec);
-        if (ContainsPdfReplacedCharacters(label))
+        if (options.IncludeLabels && ContainsPdfReplacedCharacters(label))
         {
             warnings.Add(
-                $"翼型 '{spec.Airfoil.Name}' のラベル \"{label}\" に非 ASCII 文字または制御文字が含まれているため、PDF 上では '?' に置換して描画されます。");
+                $"ラベル \"{label}\" に非 ASCII 文字が含まれているため、PDF 上では '?' に置換して描画されます。");
         }
 
-        // ラベルの推定幅 (0.72 em 安全係数) とオフセットを含む占有範囲を算出
-        var emMm = DefaultLabelFontSizePt / VectorPdfWriter.MmToPt;
-        var estimatedLabelWidthMm = label.Length * emMm * LabelWidthSafetyEmFactor;
-
-        var relLabelLeft = spec.LabelOffsetXMm;
-        var relLabelRight = spec.LabelOffsetXMm + estimatedLabelWidthMm;
-        var relLabelBaselineY = -LabelOffsetBelowFrameMm + spec.LabelOffsetYMm;
-        var relLabelBottom = Math.Min(
-            relLabelBaselineY - 0.3 * emMm - 0.5,
-            spec.LabelOffsetYMm <= 0.0 ? -DefaultLabelClearanceBelowMm + spec.LabelOffsetYMm : double.PositiveInfinity);
-        var relLabelTop = relLabelBaselineY + emMm + 0.5;
-
-        var relMinX = Math.Min(0.0, relLabelLeft);
-        var relMaxX = Math.Max(frameWidth, relLabelRight);
-        var relMinY = Math.Min(0.0, relLabelBottom);
-        var relMaxY = Math.Max(totalHeight, relLabelTop);
-
-        var occupiedWidth = relMaxX - relMinX;
-        var occupiedHeight = relMaxY - relMinY;
-        var frameOffsetX = -relMinX;
-        var frameOffsetFromTop = relMaxY - totalHeight;
-
-        var usableWidth = pageSize.WidthMm - 2.0 * options.PrintableMarginMm;
-        var usableBottomY = options.PrintableMarginMm + ScaleBarReservedHeightMm;
-        var usableTopY = pageSize.HeightMm - options.PrintableMarginMm;
-        var usableHeight = usableTopY - usableBottomY;
-
-        if (occupiedWidth > pageSize.WidthMm)
+        var maxStackH = pageSize.HeightMm - 2.0 * options.PrintableMarginMm - (options.IncludeScaleBar ? ScaleBarReservedHeightMm : 0.0);
+        if (totalHeight > maxStackH)
         {
             stopMessage =
-                $"翼型 '{spec.Airfoil.Name}' の外枠・ラベル占有幅 {occupiedWidth:F1}mm (外枠 {frameWidth:F1}mm, ラベルオフセット {spec.LabelOffsetXMm:F1}mm) が " +
-                $"A3 横幅 {pageSize.WidthMm:F1}mm を超えているため出力を停止しました。ラベル位置または翼弦長をご確認ください。";
+                $"外枠高さ {totalHeight:F1}mm が用紙の有効高さ {Math.Max(0.0, maxStackH):F1}mm を超えているため出力を停止しました。";
             return null;
         }
 
-        if (usableHeight <= 0.0 || occupiedHeight > usableHeight)
-        {
-            stopMessage =
-                $"翼型 '{spec.Airfoil.Name}' の外枠・ラベル占有高さ {occupiedHeight:F1}mm が " +
-                $"A3 有効高さ {Math.Max(0.0, usableHeight):F1}mm (下端 50mm スケールバー領域を除く) を超えているため出力を停止しました。" +
-                "外枠高さまたはラベル位置をご確認ください。";
-            return null;
-        }
-
-        // 印刷可能余白 (3〜5mm) への干渉警告
-        if (frameWidth > usableWidth)
+        var sideRemaining = (pageSize.WidthMm - frameWidth) * 0.5;
+        if (sideRemaining < MinSideWarningMm)
         {
             warnings.Add(
-                $"翼型 '{spec.Airfoil.Name}' (翼弦長 {spec.ChordMm:F1}mm) の外枠幅 {frameWidth:F1}mm が " +
-                $"印刷可能領域幅 {usableWidth:F1}mm (左右余白 {options.PrintableMarginMm:F1}mm) を超えており、" +
-                "プリンタの印刷不可余白 (3〜5mm) に掛かるおそれがあります。");
+                $"翼型 '{spec.Airfoil.Name}' (翼弦 {spec.ChordMm:F1}mm): 用紙左右の余白が {sideRemaining:F1}mm（最小目安 {MinSideWarningMm:0.#}mm 未満）です。");
         }
-        else if (occupiedWidth > usableWidth)
+        else if (sideRemaining < options.PrintableMarginMm)
         {
             warnings.Add(
-                $"翼型 '{spec.Airfoil.Name}' の外枠・ラベル占有幅 {occupiedWidth:F1}mm が " +
-                $"印刷可能領域幅 {usableWidth:F1}mm (左右余白 {options.PrintableMarginMm:F1}mm) を超えています。");
+                $"翼型 '{spec.Airfoil.Name}' (翼弦 {spec.ChordMm:F1}mm): 用紙左右の余白が {sideRemaining:F1}mm で {options.PrintableMarginMm:0.#}mm 未満のため、端が欠けるおそれがあります。");
         }
 
         stopMessage = null;
@@ -436,12 +525,11 @@ public static class AirfoilMasterPdfExporter
             RotatedPoints: rotatedPoints,
             TeOffsetXMm: teOffsetX,
             FrameWidthMm: frameWidth,
+            FrameHeightMm: options.FrameHeightMm,
+            TopBandHeightMm: options.TopBandHeightMm,
             TotalHeightMm: totalHeight,
             VerticalAlignmentMidY: verticalAlignmentMidY,
-            OccupiedWidthMm: occupiedWidth,
-            OccupiedHeightMm: occupiedHeight,
-            FrameOffsetXMm: frameOffsetX,
-            FrameOffsetFromTopMm: frameOffsetFromTop);
+            RequiredFrameHeightMm: requiredFrameHeightMm);
     }
 
     private static IReadOnlyList<Point2D> TrimDuplicateClosingPoint(IReadOnlyList<Point2D> points)
@@ -466,9 +554,16 @@ public static class AirfoilMasterPdfExporter
             return spec.CustomLabel.Trim();
         }
 
+        var prefix = !string.IsNullOrWhiteSpace(spec.ProjectName)
+            ? spec.ProjectName.Trim()
+            : spec.Airfoil.Name;
+        var rolePart = !string.IsNullOrWhiteSpace(spec.SectionRoleLabel)
+            ? $" [{spec.SectionRoleLabel.Trim()}]"
+            : string.Empty;
+
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{spec.Airfoil.Name} C={spec.ChordMm:F1}mm a={spec.EffectiveAngleDeg:F1}deg");
+            $"{prefix}{rolePart} C={spec.ChordMm:0.#}mm a={spec.EffectiveAngleDeg:0.#}deg");
     }
 
     private static bool ContainsPdfReplacedCharacters(string text)
@@ -502,100 +597,33 @@ public static class AirfoilMasterPdfExporter
         return expanded;
     }
 
-    private static List<List<LayoutRow>> PackItemsOntoPages(
-        IReadOnlyList<PreparedMasterItem> items,
+    private static List<IReadOnlyList<PreparedMasterItem>> PaginateVerticalStack(
+        IReadOnlyList<PreparedMasterItem> expandedItems,
         AirfoilMasterPdfOptions options,
         PageSizeMm pageSize)
     {
-        var margin = options.PrintableMarginMm;
-        var usableWidth = Math.Max(0.0, pageSize.WidthMm - 2.0 * margin);
-        var usableTopY = pageSize.HeightMm - margin;
-        var usableBottomY = margin + ScaleBarReservedHeightMm;
+        var maxStackH = pageSize.HeightMm - 2.0 * options.PrintableMarginMm - (options.IncludeScaleBar ? ScaleBarReservedHeightMm : 0.0);
+        var pages = new List<List<PreparedMasterItem>>();
 
-        // 1. 行 (shelf) ごとにラベル占有範囲込みで水平詰め込みを行う
-        var allRows = new List<(List<PreparedMasterItem> Items, double Width, double Height)>();
-        var currentItems = new List<PreparedMasterItem>();
-        var currentWidth = 0.0;
-        var currentHeight = 0.0;
-
-        foreach (var item in items)
+        foreach (var item in expandedItems)
         {
-            var nextWidth = currentItems.Count == 0
-                ? item.OccupiedWidthMm
-                : currentWidth + options.ItemGapMm + item.OccupiedWidthMm;
-
-            if (currentItems.Count > 0 && nextWidth > usableWidth)
+            if (pages.Count > 0)
             {
-                allRows.Add((currentItems, currentWidth, currentHeight));
-                currentItems = [item];
-                currentWidth = item.OccupiedWidthMm;
-                currentHeight = item.OccupiedHeightMm;
-            }
-            else
-            {
-                currentItems.Add(item);
-                currentWidth = nextWidth;
-                if (item.OccupiedHeightMm > currentHeight)
+                var current = pages[^1];
+                var candidateHeight = current.Sum(static x => x.TotalHeightMm)
+                    + item.TotalHeightMm
+                    + options.ItemGapMm * current.Count;
+                if (candidateHeight <= maxStackH + DimensionComparisonEpsilon)
                 {
-                    currentHeight = item.OccupiedHeightMm;
+                    current.Add(item);
+                    continue;
                 }
             }
+
+            pages.Add([item]);
         }
 
-        if (currentItems.Count > 0)
-        {
-            allRows.Add((currentItems, currentWidth, currentHeight));
-        }
-
-        // 2. 行をページへ上から順に割り付ける (下端の 50mm スケールバー領域を除外)
-        var pages = new List<List<LayoutRow>>();
-        var currentPageRows = new List<LayoutRow>();
-        var cursorTopY = usableTopY;
-
-        foreach (var row in allRows)
-        {
-            var rowBottomY = cursorTopY - row.Height;
-            if (currentPageRows.Count > 0 && rowBottomY < usableBottomY)
-            {
-                pages.Add(currentPageRows);
-                currentPageRows = [];
-                cursorTopY = usableTopY;
-                rowBottomY = cursorTopY - row.Height;
-            }
-
-            currentPageRows.Add(new LayoutRow(row.Items, row.Width, row.Height, cursorTopY));
-            cursorTopY = rowBottomY - options.ItemGapMm;
-        }
-
-        if (currentPageRows.Count > 0)
-        {
-            pages.Add(currentPageRows);
-        }
-
-        return pages;
-    }
-
-    private static List<List<LayoutRow>> LayoutOneItemPerPage(
-        IReadOnlyList<PreparedMasterItem> items,
-        AirfoilMasterPdfOptions options,
-        PageSizeMm pageSize)
-    {
-        var margin = options.PrintableMarginMm;
-        var usableTopY = pageSize.HeightMm - margin;
-        var usableBottomY = margin + ScaleBarReservedHeightMm;
-        var availableHeight = usableTopY - usableBottomY;
-
-        var pages = new List<List<LayoutRow>>(items.Count);
-        foreach (var item in items)
-        {
-            var rowTopY = availableHeight >= item.OccupiedHeightMm
-                ? usableBottomY + (availableHeight + item.OccupiedHeightMm) * 0.5
-                : usableTopY;
-
-            pages.Add([new LayoutRow([item], item.OccupiedWidthMm, item.OccupiedHeightMm, rowTopY)]);
-        }
-
-        return pages;
+        return pages.Cast<IReadOnlyList<PreparedMasterItem>>().ToList();
     }
 
     private static PlacedAirfoilFrame DrawMasterItem(
@@ -608,25 +636,25 @@ public static class AirfoilMasterPdfExporter
     {
         var strokeWidth = options.StrokeWidthMm;
         var frameRight = frameLeft + item.FrameWidthMm;
-        var frameTop = frameBottom + options.FrameHeightMm;
+        var frameTop = frameBottom + item.FrameHeightMm;
 
-        // 1. 総高 (FrameHeightMm + TopBandHeightMm = 51mm) の連続閉外枠を描画 (butt cap による外角欠けを防止)
+        // 1. 総高 (FrameHeightMm + TopBandHeightMm = 51mm) の連続閉外枠
         page.DrawRect(frameLeft, frameBottom, item.FrameWidthMm, item.TotalHeightMm, strokeWidth);
 
-        // 2. 上端 1mm 帯の下辺 (主枠 50mm 上辺の水平線)
-        if (options.TopBandHeightMm > 0.0)
+        // 2. 上端 1mm 帯の下線 (主枠 50mm 上辺)
+        if (item.TopBandHeightMm > 0.0)
         {
             page.DrawLine(new Point2D(frameLeft, frameTop), new Point2D(frameRight, frameTop), strokeWidth);
         }
 
-        // 3. 前縁・後縁の縦線 (50mm 主枠の上辺〜下辺のみ。上端 1mm 帯には入れない)
+        // 3. 前縁・後縁の縦線 (50mm 主枠のみ、上端 1mm 帯の中には引かない)
         var leX = frameLeft + options.MarginForeAftMm;
         var teX = leX + item.TeOffsetXMm;
         page.DrawLine(new Point2D(leX, frameBottom), new Point2D(leX, frameTop), strokeWidth);
         page.DrawLine(new Point2D(teX, frameBottom), new Point2D(teX, frameTop), strokeWidth);
 
         // 4. 回転済み翼型輪郭の配置・描画
-        var leY = frameBottom + options.FrameHeightMm * 0.5 - item.VerticalAlignmentMidY;
+        var leY = frameBottom + item.FrameHeightMm * 0.5 - item.VerticalAlignmentMidY;
         var placedPoints = new Point2D[item.RotatedPoints.Count];
         for (var i = 0; i < item.RotatedPoints.Count; i++)
         {
@@ -636,10 +664,13 @@ public static class AirfoilMasterPdfExporter
 
         page.DrawPolyline(placedPoints, closed: true, strokeWidth);
 
-        // 5. ラベル描画
-        var labelX = frameLeft + item.Spec.LabelOffsetXMm;
-        var labelY = frameBottom - LabelOffsetBelowFrameMm + item.Spec.LabelOffsetYMm;
-        page.DrawText(item.Label, labelX, labelY, DefaultLabelFontSizePt);
+        // 5. ラベル描画 (プロジェクト名・部位・翼弦・実効角)
+        if (options.IncludeLabels && !string.IsNullOrWhiteSpace(item.Label))
+        {
+            var labelX = frameLeft + item.Spec.LabelOffsetXMm;
+            var labelY = frameBottom - LabelOffsetBelowFrameMm + item.Spec.LabelOffsetYMm;
+            page.DrawText(item.Label, labelX, labelY, DefaultLabelFontSizePt);
+        }
 
         return new PlacedAirfoilFrame(
             Label: item.Label,

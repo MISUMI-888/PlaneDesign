@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using PlaneDesign.Core.Storage;
 
 namespace PlaneDesign.Core.Sync;
@@ -23,9 +24,8 @@ public sealed class ProjectFileSyncWatcher : IDisposable
 {
     private readonly string _targetFilePath;
     private readonly string _directoryPath;
-    private readonly string _targetFileName;
     private readonly int _debounceMs;
-    private readonly StringComparison _pathComparison;
+    private readonly string _targetPathComparisonKey;
     private readonly object _gate = new();
 
     private FileSystemWatcher? _watcher;
@@ -49,14 +49,14 @@ public sealed class ProjectFileSyncWatcher : IDisposable
         _targetFilePath = PathNormalizer.NormalizeToHostPath(filePath);
         _directoryPath = Path.GetDirectoryName(_targetFilePath)
             ?? throw new ArgumentException($"Could not determine directory for '{_targetFilePath}'.", nameof(filePath));
-        _targetFileName = Path.GetFileName(_targetFilePath);
-        if (string.IsNullOrEmpty(_targetFileName))
+        var targetFileName = Path.GetFileName(_targetFilePath);
+        if (string.IsNullOrEmpty(targetFileName))
         {
             throw new ArgumentException($"Could not determine file name for '{_targetFilePath}'.", nameof(filePath));
         }
 
         _debounceMs = debounceMs;
-        _pathComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        _targetPathComparisonKey = PathNormalizer.ToCanonicalComparisonKey(_targetFilePath);
     }
 
     public event EventHandler<FileSyncEvent>? FileChanged;
@@ -291,31 +291,41 @@ public sealed class ProjectFileSyncWatcher : IDisposable
             return;
         }
 
-        try
+        foreach (var subscription in handler.GetInvocationList())
         {
-            handler.Invoke(this, ev);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            if (ev.Kind == FileSyncEventKind.Error)
-            {
-                return;
-            }
-
+            var subscriber = (EventHandler<FileSyncEvent>)subscription;
             try
             {
-                handler.Invoke(
-                    this,
-                    new FileSyncEvent(FileSyncEventKind.Error, _targetFilePath, DateTimeOffset.UtcNow, ex.Message));
+                subscriber.Invoke(this, ev);
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                // タイマー/ウォッチャコールバック境界からの未処理例外によるプロセス停止を防ぐ
+                if (ev.Kind == FileSyncEventKind.Error)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    subscriber.Invoke(
+                        this,
+                        new FileSyncEvent(FileSyncEventKind.Error, _targetFilePath, DateTimeOffset.UtcNow, ex.Message));
+                }
+                catch (Exception notifyEx)
+                {
+                    // タイマー/ウォッチャコールバック境界からの未処理例外によるプロセス停止を防ぐ
+                    Debug.WriteLine($"File sync error notification failed: {notifyEx}");
+                }
             }
-        }
-        catch (ObjectDisposedException)
-        {
-            // Dispose 競合時のバックグラウンドスレッド停止を防ぐ
+            catch (ObjectDisposedException)
+            {
+                // Dispose 競合時のバックグラウンドスレッド停止を防ぐ
+            }
+            catch (Exception ex)
+            {
+                // 購読者ごとの例外を隔離し、他の購読者や監視コールバックを継続させる
+                Debug.WriteLine($"File sync event subscriber threw an exception: {ex}");
+            }
         }
     }
 
@@ -326,22 +336,17 @@ public sealed class ProjectFileSyncWatcher : IDisposable
             return false;
         }
 
-        var fileName = Path.GetFileName(fullPath);
-        if (!string.Equals(fileName, _targetFileName, _pathComparison))
+        try
+        {
+            return string.Equals(
+                PathNormalizer.ToCanonicalComparisonKey(fullPath),
+                _targetPathComparisonKey,
+                StringComparison.Ordinal);
+        }
+        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException)
         {
             return false;
         }
-
-        var directory = Path.GetDirectoryName(fullPath);
-        if (string.IsNullOrEmpty(directory))
-        {
-            return false;
-        }
-
-        return string.Equals(
-            Path.TrimEndingDirectorySeparator(directory),
-            Path.TrimEndingDirectorySeparator(_directoryPath),
-            _pathComparison);
     }
 
     private static bool IsIgnoredPath(string fullPath)

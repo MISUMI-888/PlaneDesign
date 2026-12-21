@@ -1,4 +1,16 @@
+using System.Collections.Immutable;
+using System.Text.Json.Serialization;
+
 namespace PlaneDesign.Core.Models;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum PropulsionLayout
+{
+    Single,
+    TwinWingMounted,
+    TwinPushPull,
+    TwinCoaxial
+}
 
 public sealed record AeroEnvironmentSettings(
     double TemperatureC = 20.0,
@@ -82,15 +94,49 @@ public sealed record WeightItem(
     }
 }
 
-public sealed record WeightSettings(
-    double FoamDensityGPerCm3 = 0.0104,
-    bool IsMultiEngine = false,
-    bool IsAutonomous = false,
-    IReadOnlyList<WeightItem>? CustomItems = null)
+public sealed record WeightSettings
 {
+    public WeightSettings(
+        double FoamDensityGPerCm3 = 0.0104,
+        bool IsMultiEngine = false,
+        bool IsAutonomous = false,
+        IReadOnlyList<WeightItem>? CustomItems = null,
+        PropulsionLayout PropulsionLayout = PropulsionLayout.Single)
+    {
+        this.FoamDensityGPerCm3 = FoamDensityGPerCm3;
+        this.IsMultiEngine = IsMultiEngine;
+        this.IsAutonomous = IsAutonomous;
+        _customItems = CustomItems is null ? null : ImmutableArray.CreateRange(CustomItems);
+        this.PropulsionLayout = PropulsionLayout;
+    }
+
+    public double FoamDensityGPerCm3 { get; init; }
+    public bool IsMultiEngine { get; init; }
+    public bool IsAutonomous { get; init; }
+
+    private IReadOnlyList<WeightItem>? _customItems;
+    public IReadOnlyList<WeightItem>? CustomItems
+    {
+        get => _customItems;
+        init => _customItems = value is null ? null : ImmutableArray.CreateRange(value);
+    }
+
+    public PropulsionLayout PropulsionLayout { get; init; }
+
+    [JsonIgnore]
+    public bool EffectiveIsMultiEngine => IsMultiEngine || PropulsionLayout != PropulsionLayout.Single;
+
     public void Validate()
     {
         NumericGuards.EnsurePositive(FoamDensityGPerCm3, nameof(FoamDensityGPerCm3));
+        if (!Enum.IsDefined(PropulsionLayout))
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(PropulsionLayout),
+                PropulsionLayout,
+                "Invalid PropulsionLayout value.");
+        }
+
         if (CustomItems is not null)
         {
             foreach (var item in CustomItems)
@@ -156,12 +202,31 @@ public sealed record PlaneProject
     public long Revision { get; init; } = 1;
     public required string Name { get; init; }
     public DateTimeOffset UpdatedAtUtc { get; init; } = DateTimeOffset.UtcNow;
-    public IReadOnlyList<PlanePart> Parts { get; init; } = [];
-    public IReadOnlyList<AirfoilData> Airfoils { get; init; } = [];
+    private IReadOnlyList<PlanePart> _parts = ImmutableArray<PlanePart>.Empty;
+    public IReadOnlyList<PlanePart> Parts
+    {
+        get => _parts;
+        init => _parts = value is null ? null! : ImmutableArray.CreateRange(value);
+    }
+
+    private IReadOnlyList<AirfoilData> _airfoils = ImmutableArray<AirfoilData>.Empty;
+    public IReadOnlyList<AirfoilData> Airfoils
+    {
+        get => _airfoils;
+        init => _airfoils = value is null ? null! : ImmutableArray.CreateRange(value);
+    }
+
     public AeroEnvironmentSettings AeroSettings { get; init; } = new();
     public WeightSettings WeightSettings { get; init; } = new();
     public AeroEdgeMappingConfig? AeroEdgeMapping { get; init; }
-    public IReadOnlyList<double>? PolarReynolds { get; init; }
+
+    private IReadOnlyList<double>? _polarReynolds;
+    public IReadOnlyList<double>? PolarReynolds
+    {
+        get => _polarReynolds;
+        init => _polarReynolds = value is null ? null : ImmutableArray.CreateRange(value);
+    }
+
     public string Notes { get; init; } = string.Empty;
 
     public static PlaneProject CreateNew(string name)
@@ -246,12 +311,74 @@ public sealed record PlaneProject
         AeroSettings.Validate();
         WeightSettings.Validate();
         AeroEdgeMapping?.Validate();
+        if (AeroEdgeMapping is { } mapping)
+        {
+            ValidateMappingReference(
+                Parts,
+                mapping.MainWingId,
+                nameof(AeroEdgeMappingConfig.MainWingId),
+                static part => part is WingPart wing && wing.Kind == PartKind.MainWing,
+                "MainWing");
+            ValidateMappingReference(
+                Parts,
+                mapping.HTailId,
+                nameof(AeroEdgeMappingConfig.HTailId),
+                static part => part is WingPart wing && wing.Kind is PartKind.HTail or PartKind.VTailAngled or PartKind.Canard,
+                "HTail");
+            ValidateMappingReference(
+                Parts,
+                mapping.VTailId,
+                nameof(AeroEdgeMappingConfig.VTailId),
+                static part => part is WingPart wing && wing.Kind is PartKind.VTail or PartKind.VTailAngled,
+                "VTail");
+            ValidateMappingReference(
+                Parts,
+                mapping.FuselageId,
+                nameof(AeroEdgeMappingConfig.FuselageId),
+                static part => part is FuselagePart,
+                "Fuselage");
+        }
         if (PolarReynolds is not null)
         {
             foreach (var reynolds in PolarReynolds)
             {
                 NumericGuards.EnsurePositive(reynolds, nameof(PolarReynolds));
             }
+        }
+    }
+
+    private static void ValidateMappingReference(
+        IReadOnlyList<PlanePart> parts,
+        Guid? partId,
+        string fieldName,
+        Func<PlanePart, bool> kindMatches,
+        string expectedLabel)
+    {
+        if (!partId.HasValue)
+        {
+            return;
+        }
+
+        PlanePart? target = null;
+        foreach (var part in parts)
+        {
+            if (part.Id == partId.Value)
+            {
+                target = part;
+                break;
+            }
+        }
+
+        if (target is null)
+        {
+            throw new InvalidOperationException(
+                $"AeroEdgeMapping.{fieldName} references missing part Id '{partId.Value}'.");
+        }
+
+        if (!kindMatches(target))
+        {
+            throw new InvalidOperationException(
+                $"AeroEdgeMapping.{fieldName} references part '{target.Name}' (Id: {target.Id}, Kind: {target.Kind}), which is not a valid {expectedLabel} part.");
         }
     }
 }

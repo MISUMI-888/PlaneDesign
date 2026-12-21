@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Xml.Linq;
+using PlaneDesign.Core.Aero;
 using PlaneDesign.Core.Export;
 using PlaneDesign.Core.Models;
+using PlaneDesign.Core.Pdf;
 using PlaneDesign.Core.Sections;
 using PlaneDesign.Core.Weight;
 using Xunit;
@@ -876,5 +878,353 @@ public sealed class WeightAndExportTests : IDisposable
 
         // 厚さ 5 mm => 体積 = 450 cm^3
         Assert.Equal(450.0, result5mm.Rows[0].VolumeCm3!.Value, precision: 6);
+    }
+
+    [Fact]
+    public void TwinEngineTemplates_WingMounted_PushPull_Coaxial_ComputeExpectedMassAndInertia()
+    {
+        var baseWing = new WingPart
+        {
+            Name = "MainWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            PlateThicknessMm = 3.0,
+            Sections =
+            [
+                new WingSection(0.0, 160.0, 100.0),
+                new WingSection(350.0, 110.0, 120.0)
+            ]
+        };
+
+        var wingMountedItems = WeightAndInertiaCalculator.CreateTwinEngineElectronicsTemplate(
+            PropulsionLayout.TwinWingMounted,
+            primaryMotorCgMm: new Point3D(100.0, 150.0, 0.0),
+            commonCgMm: new Point3D(160.0, 0.0, 0.0));
+        var pushPullItems = WeightAndInertiaCalculator.CreateTwinEngineElectronicsTemplate(
+            PropulsionLayout.TwinPushPull,
+            primaryMotorCgMm: new Point3D(20.0, 0.0, 0.0),
+            secondaryMotorCgMm: new Point3D(420.0, 0.0, 0.0),
+            commonCgMm: new Point3D(160.0, 0.0, 0.0));
+        var coaxialItems = WeightAndInertiaCalculator.CreateTwinEngineElectronicsTemplate(
+            PropulsionLayout.TwinCoaxial,
+            primaryMotorCgMm: new Point3D(40.0, 0.0, 0.0),
+            coaxialOffsetXMm: 25.0,
+            commonCgMm: new Point3D(160.0, 0.0, 0.0));
+
+        var projWing = PlaneProject.CreateNew("TwinWing") with
+        {
+            Parts = [baseWing],
+            WeightSettings = new WeightSettings(PropulsionLayout: PropulsionLayout.TwinWingMounted, CustomItems: wingMountedItems)
+        };
+        var projPushPull = PlaneProject.CreateNew("TwinPushPull") with
+        {
+            Parts = [baseWing],
+            WeightSettings = new WeightSettings(PropulsionLayout: PropulsionLayout.TwinPushPull, CustomItems: pushPullItems)
+        };
+        var projCoaxial = PlaneProject.CreateNew("TwinCoaxial") with
+        {
+            Parts = [baseWing],
+            WeightSettings = new WeightSettings(PropulsionLayout: PropulsionLayout.TwinCoaxial, CustomItems: coaxialItems)
+        };
+
+        var rWing = WeightAndInertiaCalculator.Calculate(projWing);
+        var rPushPull = WeightAndInertiaCalculator.Calculate(projPushPull);
+        var rCoaxial = WeightAndInertiaCalculator.Calculate(projCoaxial);
+
+        Assert.Equal(rWing.ElectronicsMassGrams, rPushPull.ElectronicsMassGrams, precision: 6);
+        Assert.Equal(rWing.ElectronicsMassGrams, rCoaxial.ElectronicsMassGrams, precision: 6);
+        Assert.False(rWing.StandardElectronicsApplied);
+        Assert.Equal(0.0, rWing.CenterOfGravityMm.Y, precision: 6);
+        Assert.True(rWing.InertiaMm2G.Ixx > rCoaxial.InertiaMm2G.Ixx);
+        Assert.True(rWing.InertiaMm2G.Izz > rCoaxial.InertiaMm2G.Izz);
+        Assert.True(rPushPull.InertiaMm2G.Iyy > rCoaxial.InertiaMm2G.Iyy);
+        Assert.True(rCoaxial.CenterOfGravityMm.X < rPushPull.CenterOfGravityMm.X);
+
+        // PropulsionLayout だけ双発指定かつ未入力でも標準単発目安表は適用せず警告
+        var projNoItems = PlaneProject.CreateNew("TwinNoItems") with
+        {
+            Parts = [baseWing],
+            WeightSettings = new WeightSettings(PropulsionLayout: PropulsionLayout.TwinCoaxial)
+        };
+        var rNoItems = WeightAndInertiaCalculator.Calculate(projNoItems);
+        Assert.False(rNoItems.StandardElectronicsApplied);
+        Assert.Contains(rNoItems.Warnings, w => w.Contains("双発以上", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void SymmetricNacelleOrBoom_DoublesMassAndCentersY()
+    {
+        var singleBoom = new FuselagePart
+        {
+            Name = "SingleBoom",
+            Kind = PartKind.Fuselage,
+            Role = PartRole.Auxiliary,
+            Symmetry = false,
+            Origin = new Point3D(100.0, 150.0, 0.0),
+            Stations =
+            [
+                new FuselageStation(0.0, SectionPresetKind.Circle, 24.0, 12.0, 12.0),
+                new FuselageStation(200.0, SectionPresetKind.Circle, 24.0, 12.0, 12.0)
+            ]
+        };
+        var symBoom = singleBoom with { Name = "TwinBoom", Symmetry = true };
+
+        var rSingle = WeightAndInertiaCalculator.Calculate(
+            PlaneProject.CreateNew("SingleBoom") with { Parts = [singleBoom] },
+            new WeightCalculationOptions(UseStandardElectronicsPresets: false));
+        var rSym = WeightAndInertiaCalculator.Calculate(
+            PlaneProject.CreateNew("SymBoom") with { Parts = [symBoom] },
+            new WeightCalculationOptions(UseStandardElectronicsPresets: false));
+
+        var symRow = Assert.Single(rSym.Rows);
+        Assert.Equal(2, symRow.Quantity);
+        Assert.Equal(rSingle.FuselageFoamMassGrams * 2.0, rSym.FuselageFoamMassGrams, precision: 6);
+        Assert.Equal(0.0, rSym.CenterOfGravityMm.Y, precision: 6);
+        Assert.True(rSym.InertiaMm2G.Ixx > rSingle.InertiaMm2G.Ixx);
+        Assert.True(rSym.InertiaMm2G.Izz > rSingle.InertiaMm2G.Izz);
+    }
+
+    [Fact]
+    public void SingleMotorPusher_ComputesRearwardCgAndExportsThreeView()
+    {
+        var fuselage = new FuselagePart
+        {
+            Name = "PusherFuse",
+            Kind = PartKind.Fuselage,
+            Role = PartRole.Fuselage,
+            Stations =
+            [
+                new FuselageStation(0.0, SectionPresetKind.Ellipse, 36.0, 20.0, 16.0),
+                new FuselageStation(180.0, SectionPresetKind.RoundedRectangle, 60.0, 32.0, 24.0, CornerRadiusMm: 5.0),
+                new FuselageStation(420.0, SectionPresetKind.Ellipse, 24.0, 16.0, 12.0)
+            ]
+        };
+        var wing = new WingPart
+        {
+            Name = "MainWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            Origin = new Point3D(0.0, 0.0, 22.0),
+            PlateThicknessMm = 3.0,
+            Sections =
+            [
+                new WingSection(0.0, 150.0, 140.0),
+                new WingSection(320.0, 100.0, 160.0)
+            ]
+        };
+        var hTail = new WingPart
+        {
+            Name = "HTail",
+            Kind = PartKind.HTail,
+            Role = PartRole.HorizontalTail,
+            Symmetry = true,
+            Origin = new Point3D(370.0, 0.0, 10.0),
+            PlateThicknessMm = 3.0,
+            Sections = [new WingSection(0.0, 65.0, 0.0), new WingSection(110.0, 45.0, 10.0)]
+        };
+
+        var tractorItems = WeightAndInertiaCalculator.CreateSingleEngineElectronicsTemplate(
+            motorCgMm: new Point3D(10.0, 0.0, 0.0),
+            fuselageCgMm: new Point3D(160.0, 0.0, 0.0));
+        var pusherItems = WeightAndInertiaCalculator.CreateSingleEngineElectronicsTemplate(
+            motorCgMm: new Point3D(410.0, 0.0, 10.0),
+            fuselageCgMm: new Point3D(160.0, 0.0, 0.0));
+
+        var projTractor = PlaneProject.CreateNew("Tractor") with
+        {
+            Parts = [fuselage, wing, hTail],
+            WeightSettings = new WeightSettings(PropulsionLayout: PropulsionLayout.Single, CustomItems: tractorItems)
+        };
+        var projPusher = PlaneProject.CreateNew("Pusher") with
+        {
+            Parts = [fuselage, wing, hTail],
+            WeightSettings = new WeightSettings(PropulsionLayout: PropulsionLayout.Single, CustomItems: pusherItems)
+        };
+
+        var rTractor = WeightAndInertiaCalculator.Calculate(projTractor);
+        var rPusher = WeightAndInertiaCalculator.Calculate(projPusher);
+        Assert.True(rPusher.CenterOfGravityMm.X > rTractor.CenterOfGravityMm.X);
+
+        var aero = AerodynamicsCalculator.CalculateFromProject(projPusher, new ProjectAeroOptions(AircraftMassKg: rPusher.Si.TotalMassKg));
+        Assert.True(aero.Exact.AerodynamicCenter25XMm > 140.0);
+
+        var pdf = ThreeViewPdfExporter.Build(projPusher);
+        Assert.True(PdfStreamCoordinateExtractor.VerifyXrefTable(pdf.PdfBytes, out var err), err);
+    }
+
+    [Fact]
+    public void TwinBoomOnly_TwoUnderWingMotors_ComputesWeightAeroAndThreeView()
+    {
+        var booms = new FuselagePart
+        {
+            Name = "TwinBoom",
+            Kind = PartKind.Fuselage,
+            Role = PartRole.Auxiliary,
+            Symmetry = true,
+            Origin = new Point3D(120.0, 150.0, 0.0),
+            Stations =
+            [
+                new FuselageStation(0.0, SectionPresetKind.Circle, 24.0, 12.0, 12.0),
+                new FuselageStation(340.0, SectionPresetKind.Circle, 18.0, 9.0, 9.0)
+            ]
+        };
+        var wing = new WingPart
+        {
+            Name = "MainWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            Origin = new Point3D(0.0, 0.0, 18.0),
+            PlateThicknessMm = 3.0,
+            Sections =
+            [
+                new WingSection(0.0, 170.0, 80.0),
+                new WingSection(420.0, 120.0, 100.0)
+            ]
+        };
+        var hTail = new WingPart
+        {
+            Name = "HTail",
+            Kind = PartKind.HTail,
+            Role = PartRole.HorizontalTail,
+            Symmetry = true,
+            Origin = new Point3D(420.0, 0.0, 20.0),
+            PlateThicknessMm = 3.0,
+            Sections = [new WingSection(0.0, 75.0, 0.0), new WingSection(150.0, 75.0, 0.0)]
+        };
+        var vTail = new WingPart
+        {
+            Name = "VTailBoom",
+            Kind = PartKind.VTail,
+            Role = PartRole.VerticalTail,
+            Symmetry = true,
+            Origin = new Point3D(420.0, 150.0, 0.0),
+            PlateThicknessMm = 3.0,
+            Sections = [new WingSection(0.0, 80.0, 0.0), new WingSection(90.0, 50.0, 15.0)]
+        };
+
+        var items = WeightAndInertiaCalculator.CreateTwinEngineElectronicsTemplate(
+            PropulsionLayout.TwinWingMounted,
+            primaryMotorCgMm: new Point3D(75.0, 120.0, -18.0),
+            commonCgMm: new Point3D(140.0, 0.0, 10.0));
+
+        var project = PlaneProject.CreateNew("TwinBoomUnderWing") with
+        {
+            Parts = [booms, wing, hTail, vTail],
+            WeightSettings = new WeightSettings(
+                IsMultiEngine: true,
+                PropulsionLayout: PropulsionLayout.TwinWingMounted,
+                CustomItems: items)
+        };
+
+        var weight = WeightAndInertiaCalculator.Calculate(project);
+        Assert.Equal(2, weight.Rows.First(r => r.Name == "TwinBoom").Quantity);
+        Assert.Equal(0.0, weight.CenterOfGravityMm.Y, precision: 6);
+        Assert.True(weight.TotalMassGrams > 100.0);
+
+        var aero = AerodynamicsCalculator.CalculateFromProject(project, new ProjectAeroOptions(AircraftMassKg: weight.Si.TotalMassKg));
+        Assert.True(aero.Exact.AerodynamicCenter25XMm > 80.0);
+
+        var pdf = ThreeViewPdfExporter.Build(project, new ThreeViewPdfOptions(ShowAerodynamicCenter: true));
+        Assert.True(PdfStreamCoordinateExtractor.VerifyXrefTable(pdf.PdfBytes, out var err), err);
+        var page = Assert.Single(PdfStreamCoordinateExtractor.Extract(pdf.PdfBytes));
+        Assert.Contains(page.Texts, t => t.Contains("AC X=", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TwinVTail_HTailOnSingleFuselage_ComputesDoubleFinAeroWeightAndMirroredThreeView()
+    {
+        var fuselage = new FuselagePart
+        {
+            Name = "Fuselage",
+            Kind = PartKind.Fuselage,
+            Role = PartRole.Fuselage,
+            Symmetry = true,
+            Stations =
+            [
+                new FuselageStation(0.0, SectionPresetKind.Ellipse, 36.0, 20.0, 16.0),
+                new FuselageStation(180.0, SectionPresetKind.RoundedRectangle, 60.0, 32.0, 24.0, CornerRadiusMm: 5.0),
+                new FuselageStation(420.0, SectionPresetKind.Ellipse, 24.0, 16.0, 12.0)
+            ]
+        };
+        var wing = new WingPart
+        {
+            Name = "MainWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            Origin = new Point3D(0.0, 0.0, 22.0),
+            PlateThicknessMm = 3.0,
+            Sections =
+            [
+                new WingSection(0.0, 160.0, 100.0),
+                new WingSection(350.0, 110.0, 120.0)
+            ]
+        };
+        var hTail = new WingPart
+        {
+            Name = "HTail",
+            Kind = PartKind.HTail,
+            Role = PartRole.HorizontalTail,
+            Symmetry = true,
+            Origin = new Point3D(370.0, 0.0, 10.0),
+            PlateThicknessMm = 3.0,
+            Sections =
+            [
+                new WingSection(0.0, 75.0, 0.0),
+                new WingSection(120.0, 75.0, 0.0)
+            ]
+        };
+        var singleFin = new WingPart
+        {
+            Name = "VTail",
+            Kind = PartKind.VTail,
+            Role = PartRole.VerticalTail,
+            Symmetry = false,
+            Origin = new Point3D(370.0, 120.0, 10.0),
+            PlateThicknessMm = 3.0,
+            Sections =
+            [
+                new WingSection(0.0, 80.0, 0.0),
+                new WingSection(100.0, 50.0, 20.0)
+            ]
+        };
+        var twinFin = singleFin with { Symmetry = true };
+
+        var projSingle = PlaneProject.CreateNew("SingleFinOffset") with
+        {
+            Parts = [fuselage, wing, hTail, singleFin]
+        };
+        var projTwin = PlaneProject.CreateNew("TwinVTailHTailSample") with
+        {
+            Parts = [fuselage, wing, hTail, twinFin]
+        };
+
+        var wSingle = WeightAndInertiaCalculator.Calculate(projSingle, new WeightCalculationOptions(UseStandardElectronicsPresets: false));
+        var wTwin = WeightAndInertiaCalculator.Calculate(projTwin, new WeightCalculationOptions(UseStandardElectronicsPresets: false));
+
+        var singleFinMass = wSingle.Rows.First(r => r.Name == "VTail").SubtotalGrams;
+        var twinFinMass = wTwin.Rows.First(r => r.Name == "VTail").SubtotalGrams;
+        Assert.Equal(singleFinMass * 2.0, twinFinMass, precision: 6);
+        Assert.Equal(0.0, wTwin.CenterOfGravityMm.Y, precision: 6);
+        Assert.True(wTwin.InertiaMm2G.Ixx > wSingle.InertiaMm2G.Ixx);
+        Assert.True(wTwin.InertiaMm2G.Izz > wSingle.InertiaMm2G.Izz);
+
+        var aSingle = AerodynamicsCalculator.CalculateFromProject(projSingle, new ProjectAeroOptions(AircraftMassKg: wSingle.Si.TotalMassKg));
+        var aTwin = AerodynamicsCalculator.CalculateFromProject(projTwin, new ProjectAeroOptions(AircraftMassKg: wTwin.Si.TotalMassKg));
+        Assert.Equal(aSingle.Exact.VTailAreaM2 * 2.0, aTwin.Exact.VTailAreaM2, precision: 6);
+        Assert.Equal(aSingle.Exact.VTailVolumeCoeffCv * 2.0, aTwin.Exact.VTailVolumeCoeffCv, precision: 6);
+
+        var pdfSingle = ThreeViewPdfExporter.Build(projSingle, new ThreeViewPdfOptions(ShowAerodynamicCenter: true));
+        var pdfTwin = ThreeViewPdfExporter.Build(projTwin, new ThreeViewPdfOptions(ShowAerodynamicCenter: true));
+        Assert.True(PdfStreamCoordinateExtractor.VerifyXrefTable(pdfTwin.PdfBytes, out var err), err);
+
+        var singlePage = Assert.Single(PdfStreamCoordinateExtractor.Extract(pdfSingle.PdfBytes));
+        var twinPage = Assert.Single(PdfStreamCoordinateExtractor.Extract(pdfTwin.PdfBytes));
+        Assert.Contains(twinPage.Texts, t => t.Contains("AC X=", StringComparison.Ordinal));
+        // 双尾翼ミラー分だけ線分が増え、中心線に対して左右対称に配置される
+        Assert.True(twinPage.Segments.Count > singlePage.Segments.Count);
     }
 }

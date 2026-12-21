@@ -590,12 +590,9 @@ public sealed class MasterPdfTests
         Assert.InRange(Math.Abs(page.WidthMm - 420.0), 0.0, CoordinateToleranceMm);
         Assert.InRange(Math.Abs(page.HeightMm - 297.0), 0.0, CoordinateToleranceMm);
 
-        // 50mm scale bar present
-        var scaleBarBase = page.Segments.FirstOrDefault(s =>
-            s.StartMm.Y < 25.0
-            && Math.Abs(s.EndMm.Y - s.StartMm.Y) < CoordinateToleranceMm
-            && Math.Abs(Math.Abs(s.EndMm.X - s.StartMm.X) - 50.0) <= CoordinateToleranceMm);
-        Assert.NotNull(scaleBarBase);
+        // HTML / Kawasaki Master 互換: 左右中央 ((420 - 240)/2 = 90mm)・上下中央 ((297 - 51)/2 = 123mm)
+        Assert.InRange(Math.Abs(placed.FrameLeftMm - 90.0), 0.0, CoordinateToleranceMm);
+        Assert.InRange(Math.Abs(placed.FrameBottomMm - 123.0), 0.0, CoordinateToleranceMm);
 
         // Frame + airfoil segments (y > 50mm)
         var frameAreaSegments = page.Segments.Where(s => s.StartMm.Y > 50.0 && s.EndMm.Y > 50.0).ToList();
@@ -793,7 +790,7 @@ public sealed class MasterPdfTests
 
         Assert.False(result.OutputStoppedForConfirmation);
         Assert.NotNull(result.PdfBytes);
-        Assert.Contains(result.Warnings, w => w.Contains("バウンディングボックス中心", StringComparison.Ordinal));
+        Assert.Contains(result.Warnings, w => w.Contains("自動調整しました", StringComparison.Ordinal));
 
         var placed = Assert.Single(result.Placements);
         var page = Assert.Single(PdfStreamCoordinateExtractor.Extract(result.PdfBytes!));
@@ -1036,6 +1033,149 @@ public sealed class MasterPdfTests
         }
 
         return pages;
+    }
+
+    [Fact]
+    public void AirfoilMasterPdfExporter_BuildSpecsFromWing_FormatsProjectRoleChordAndStacksVerticallyWith12mmGap()
+    {
+        var airfoil = Naca4Generator.Generate("2412");
+        var wing = new WingPart
+        {
+            Name = "MainWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Sections =
+            [
+                new WingSection(0.0, 220.0, 0.0, IncidenceDeg: 2.0, WashoutDeg: 0.0, AirfoilId: airfoil.Id),
+                new WingSection(380.0, 140.0, 20.0, IncidenceDeg: 2.0, WashoutDeg: 1.5, AirfoilId: airfoil.Id)
+            ]
+        };
+        var project = PlaneProject.CreateNew("QuasarTest") with
+        {
+            Airfoils = [airfoil],
+            Parts = [wing]
+        };
+
+        var specs = AirfoilMasterPdfExporter.BuildSpecsFromWing(project, wing, copiesPerSection: 1);
+        Assert.Equal(2, specs.Count);
+
+        var result = AirfoilMasterPdfExporter.Build(specs);
+        Assert.False(result.OutputStoppedForConfirmation);
+        Assert.NotNull(result.PdfBytes);
+        Assert.Equal(1, result.PageCount);
+        Assert.Equal(2, result.Placements.Count);
+
+        // 縦 12.0 mm 間隔で上下中央揃え (総高 = 51 + 12 + 51 = 114 mm)
+        var topFrame = result.Placements[0];
+        var bottomFrame = result.Placements[1];
+        Assert.InRange(Math.Abs((topFrame.FrameBottomMm - (bottomFrame.FrameBottomMm + bottomFrame.TotalHeightMm)) - 12.0), 0.0, CoordinateToleranceMm);
+        Assert.Contains("QuasarTest", topFrame.Label, StringComparison.Ordinal);
+        Assert.Contains("[Root]", topFrame.Label, StringComparison.Ordinal);
+        Assert.Contains("C=220mm", topFrame.Label, StringComparison.Ordinal);
+        Assert.Contains("QuasarTest", bottomFrame.Label, StringComparison.Ordinal);
+        Assert.Contains("[Tip]", bottomFrame.Label, StringComparison.Ordinal);
+        Assert.Contains("C=140mm", bottomFrame.Label, StringComparison.Ordinal);
+
+        var page = Assert.Single(PdfStreamCoordinateExtractor.Extract(result.PdfBytes!));
+        Assert.Contains(page.Texts, t => t.Contains("QuasarTest [Root] C=220mm", StringComparison.Ordinal));
+        Assert.Contains(page.Texts, t => t.Contains("QuasarTest [Tip] C=140mm", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ThreeViewPdfExporter_BuildsAlignedThreeViewPdfWithValidStructure()
+    {
+        var fuselage = new FuselagePart
+        {
+            Name = "Fuselage",
+            Kind = PartKind.Fuselage,
+            Role = PartRole.Fuselage,
+            Stations =
+            [
+                new FuselageStation(0.0, SectionPresetKind.Ellipse, 36.0, 20.0, 16.0),
+                new FuselageStation(200.0, SectionPresetKind.RoundedRectangle, 64.0, 36.0, 28.0, CornerRadiusMm: 6.0),
+                new FuselageStation(480.0, SectionPresetKind.Ellipse, 20.0, 16.0, 12.0)
+            ],
+            HollowZones = [new HollowZone(60.0, 320.0, WallThicknessMm: 8.0)]
+        };
+        var mainWing = new WingPart
+        {
+            Name = "MainWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            Origin = new Point3D(0.0, 0.0, 24.0),
+            Sections =
+            [
+                new WingSection(0.0, 160.0, 100.0, DihedralDeg: 4.0, IncidenceDeg: 2.0),
+                new WingSection(380.0, 110.0, 120.0, DihedralDeg: 4.0, IncidenceDeg: 2.0, WashoutDeg: 1.0)
+            ]
+        };
+        var project = PlaneProject.CreateNew("ThreeViewSample") with
+        {
+            Parts = [fuselage, mainWing]
+        };
+
+        var result = ThreeViewPdfExporter.Build(project);
+        Assert.NotNull(result.PdfBytes);
+        Assert.Equal(VectorPdfWriter.A3Landscape, result.PageSizeUsed);
+        Assert.True(result.ScaleDenominatorUsed >= 1.0);
+        Assert.True(PdfStreamCoordinateExtractor.VerifyXrefTable(result.PdfBytes, out var xrefError), xrefError);
+
+        var page = Assert.Single(PdfStreamCoordinateExtractor.Extract(result.PdfBytes));
+        Assert.InRange(Math.Abs(page.WidthMm - 420.0), 0.0, CoordinateToleranceMm);
+        Assert.InRange(Math.Abs(page.HeightMm - 297.0), 0.0, CoordinateToleranceMm);
+        Assert.NotEmpty(page.Segments);
+        Assert.Contains(page.Texts, t => t.Contains("FRONT VIEW (YZ)", StringComparison.Ordinal));
+        Assert.Contains(page.Texts, t => t.Contains("TOP VIEW (XY)", StringComparison.Ordinal));
+        Assert.Contains(page.Texts, t => t.Contains("SIDE VIEW (XZ)", StringComparison.Ordinal));
+        Assert.Contains(page.Texts, t => t.Contains("ThreeViewSample", StringComparison.Ordinal));
+
+        // 空プロジェクトはエラー
+        var emptyProject = PlaneProject.CreateNew("Empty");
+        Assert.Throws<InvalidOperationException>(() => ThreeViewPdfExporter.Build(emptyProject));
+    }
+
+    [Fact]
+    public void ThreeViewPdf_DrawsAerodynamicCenterWhenEnabled_AndOmitsWhenDisabled()
+    {
+        var fuselage = new FuselagePart
+        {
+            Name = "AcTestFuse",
+            Kind = PartKind.Fuselage,
+            Role = PartRole.Fuselage,
+            Stations =
+            [
+                new FuselageStation(0.0, SectionPresetKind.Ellipse, 36.0, 20.0, 16.0),
+                new FuselageStation(420.0, SectionPresetKind.Ellipse, 24.0, 16.0, 12.0)
+            ]
+        };
+        var mainWing = new WingPart
+        {
+            Name = "AcTestWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            Origin = new Point3D(0.0, 0.0, 20.0),
+            Sections =
+            [
+                new WingSection(0.0, 160.0, 100.0),
+                new WingSection(360.0, 120.0, 110.0)
+            ]
+        };
+        var project = PlaneProject.CreateNew("AcPdfTest") with
+        {
+            Parts = [fuselage, mainWing]
+        };
+
+        var withAc = ThreeViewPdfExporter.Build(project, new ThreeViewPdfOptions(ShowAerodynamicCenter: true));
+        var withAcPage = Assert.Single(PdfStreamCoordinateExtractor.Extract(withAc.PdfBytes));
+        Assert.Contains(withAcPage.Texts, t => t.Contains("AC X=", StringComparison.Ordinal));
+        Assert.Contains(withAcPage.Texts, t => t.Contains("(25%MAC)", StringComparison.Ordinal));
+
+        var withoutAc = ThreeViewPdfExporter.Build(project, new ThreeViewPdfOptions(ShowAerodynamicCenter: false));
+        var withoutAcPage = Assert.Single(PdfStreamCoordinateExtractor.Extract(withoutAc.PdfBytes));
+        Assert.DoesNotContain(withoutAcPage.Texts, t => t.Contains("AC X=", StringComparison.Ordinal));
+        Assert.DoesNotContain(withoutAcPage.Texts, t => t.Contains("(25%MAC)", StringComparison.Ordinal));
     }
 
     #endregion

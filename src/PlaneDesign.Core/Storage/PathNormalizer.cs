@@ -97,14 +97,35 @@ public static partial class PathNormalizer
     /// </summary>
     public static string EnsureWithinAllowedRoot(string path, string allowedRoot)
     {
+        return ResolveRealPathWithinAllowedRoot(path, allowedRoot);
+    }
+
+    /// <summary>
+    /// 許可ルート内の実パスを解決して検証する。
+    /// 対象や親ディレクトリが未作成の場合は、存在する最も深い祖先まで遡って
+    /// シンボリックリンク (ResolveLinkTarget) を解決し、未作成部分を付加したパスを返す。
+    /// 解決結果が許可ルート外を指す場合は PathAccessDeniedException を投げる。
+    /// </summary>
+    public static string ResolveRealPathWithinAllowedRoot(string path, string allowedRoot)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new ArgumentException("Path must not be empty.", nameof(path));
+        }
+
         if (string.IsNullOrWhiteSpace(allowedRoot))
         {
             throw new ArgumentException("Allowed root must not be empty.", nameof(allowedRoot));
         }
 
-        var normalizedHost = NormalizeToHostPath(path);
-        var targetKey = ToCanonicalComparisonKey(normalizedHost);
-        var rootKey = ToCanonicalComparisonKey(NormalizeToHostPath(allowedRoot)).TrimEnd('/');
+        var normalizedPath = NormalizeToHostPath(path);
+        var normalizedRoot = NormalizeToHostPath(allowedRoot);
+
+        var resolvedPath = ResolveRealPathByAncestorWalk(normalizedPath);
+        var resolvedRoot = ResolveRealPathByAncestorWalk(normalizedRoot);
+
+        var targetKey = ToCanonicalComparisonKey(resolvedPath);
+        var rootKey = ToCanonicalComparisonKey(resolvedRoot).TrimEnd('/');
 
         var isExact = string.Equals(targetKey.TrimEnd('/'), rootKey, StringComparison.Ordinal);
         var isChild = targetKey.StartsWith(rootKey + "/", StringComparison.Ordinal);
@@ -114,7 +135,25 @@ public static partial class PathNormalizer
             throw new PathAccessDeniedException(path, allowedRoot);
         }
 
-        return normalizedHost;
+        return resolvedPath;
+    }
+
+    /// <summary>
+    /// 読み取り対象パスを許可ルート境界内で検証し、実パスを返す。
+    /// ファイルの存在確認自体は呼び出し側で行う。
+    /// </summary>
+    public static string ResolveAndValidateForRead(string path, string allowedRoot)
+    {
+        return ResolveRealPathWithinAllowedRoot(path, allowedRoot);
+    }
+
+    /// <summary>
+    /// 書き込み対象パスを許可ルート境界内で検証し、実パスを返す。
+    /// 未作成のファイルや親ディレクトリは、存在する祖先のシンボリックリンク解決結果に付加して返す。
+    /// </summary>
+    public static string ResolveAndValidateForWrite(string path, string allowedRoot)
+    {
+        return ResolveRealPathWithinAllowedRoot(path, allowedRoot);
     }
 
     /// <summary>
@@ -245,6 +284,69 @@ public static partial class PathNormalizer
 
         throw new IOException(
             $"Exceeded maximum symbolic link resolution depth ({MaxSymlinkResolutionDepth}) for path '{fullPath}'.");
+    }
+
+    private static string ResolveRealPathByAncestorWalk(string normalizedHostPath)
+    {
+        var fullPath = StripExtendedPrefix(Path.GetFullPath(normalizedHostPath));
+
+        for (var depth = 0; depth < MaxSymlinkResolutionDepth; depth++)
+        {
+            var pendingSegments = new Stack<string>();
+            var probe = fullPath;
+            var redirected = false;
+
+            while (true)
+            {
+                var linkTarget = TryResolveSingleEntryTarget(probe, out var entryExistsOrIsLink);
+                if (entryExistsOrIsLink && linkTarget is not null)
+                {
+                    var rebuilt = linkTarget;
+                    while (pendingSegments.Count > 0)
+                    {
+                        rebuilt = Path.Combine(rebuilt, pendingSegments.Pop());
+                    }
+
+                    fullPath = StripExtendedPrefix(Path.GetFullPath(rebuilt));
+                    redirected = true;
+                    break;
+                }
+
+                if (entryExistsOrIsLink)
+                {
+                    var rebuilt = probe;
+                    while (pendingSegments.Count > 0)
+                    {
+                        rebuilt = Path.Combine(rebuilt, pendingSegments.Pop());
+                    }
+
+                    return StripExtendedPrefix(Path.GetFullPath(rebuilt));
+                }
+
+                var parent = Path.GetDirectoryName(probe);
+                if (string.IsNullOrEmpty(parent) || string.Equals(parent, probe, StringComparison.Ordinal))
+                {
+                    var rebuilt = probe;
+                    while (pendingSegments.Count > 0)
+                    {
+                        rebuilt = Path.Combine(rebuilt, pendingSegments.Pop());
+                    }
+
+                    return StripExtendedPrefix(Path.GetFullPath(rebuilt));
+                }
+
+                pendingSegments.Push(Path.GetFileName(probe));
+                probe = parent;
+            }
+
+            if (!redirected)
+            {
+                return fullPath;
+            }
+        }
+
+        throw new IOException(
+            $"Exceeded maximum symbolic link resolution depth ({MaxSymlinkResolutionDepth}) for path '{normalizedHostPath}'.");
     }
 
     private static string? TryResolveSingleEntryTarget(string candidate, out bool entryExistsOrIsLink)

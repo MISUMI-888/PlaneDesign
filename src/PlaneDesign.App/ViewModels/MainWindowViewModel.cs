@@ -25,7 +25,7 @@ public enum CadToolMode
 /// <see cref="DocumentSessionController"/> を中核に、3D 幾何編集・作図・対称描画・スナップ・
 /// 未接続端点ナビゲーション・空力/重量計算・4 ビュー同期・競合/ファイル異常状態を統合管理する。
 /// </summary>
-public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
+public sealed partial class MainWindowViewModel : INotifyPropertyChanged, IDisposable
 {
     public const string ViewportTopXY = ViewportConstants.ViewportTopXY;
     public const string ViewportSideXZ = ViewportConstants.ViewportSideXZ;
@@ -46,12 +46,14 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
     private readonly int _ownerThreadId;
     private readonly ObservableCollection<PlanePart> _parts = [];
     private readonly HashSet<Guid> _deferredClosedLoopPartIds = [];
+    private ProjectRepository? _historyRepository;
 
     private PlaneProject _currentProject;
     private PlaneProject? _previewProject;
     private CadToolMode _activeTool = CadToolMode.Select;
     private string _drawDimensionInputText = string.Empty;
     private bool _symmetryDrawEnabled;
+    private bool _showAerodynamicCenter = true;
     private SnapOptions _snapOptions = new();
     private (bool Endpoint, bool Midpoint, bool Grid) _lastEnabledSnapFlags = (true, true, true);
     private PlanePart? _selectedPart;
@@ -75,8 +77,9 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
     private bool _disposed;
 
     public MainWindowViewModel()
-        : this(CreateDefaultSession())
+        : this(CreateDefaultSession(out var repository))
     {
+        _historyRepository = repository;
     }
 
     public MainWindowViewModel(DocumentSessionController session)
@@ -178,6 +181,26 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
             OnPropertyChanged();
         }
     }
+
+    public bool ShowAerodynamicCenter
+    {
+        get => _showAerodynamicCenter;
+        set
+        {
+            if (_showAerodynamicCenter == value)
+            {
+                return;
+            }
+
+            _showAerodynamicCenter = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public string AerodynamicCenterReadoutText =>
+        AeroSummary is { Exact: { } ex } && double.IsFinite(ex.AerodynamicCenter25XMm)
+            ? string.Create(CultureInfo.InvariantCulture, $"X = {ex.AerodynamicCenter25XMm:F1} mm (25% MAC)")
+            : "未計算";
 
     public SnapOptions SnapOptions
     {
@@ -542,45 +565,6 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
             : $"ビュー拘束: {axisRule} [{controlPointLabel}]";
     }
 
-    public SnapResult SnapPoint(ViewPlane view, Point2D cursorMm)
-    {
-        NumericGuards.EnsureFinite(cursorMm, nameof(cursorMm));
-        var segments = Project.Parts
-            .OfType<CustomPart>()
-            .Where(p => p.Plane == view)
-            .SelectMany(p => p.Segments)
-            .ToArray();
-
-        return SnapEngine.SnapPoint(cursorMm, _snapOptions, segments);
-    }
-
-    public void FocusNextOpenEndpoint()
-    {
-        if (_openEndpointTargets.Count == 0)
-        {
-            return;
-        }
-
-        _openEndpointFocusIndex = (_openEndpointFocusIndex + 1) % _openEndpointTargets.Count;
-        var target = _openEndpointTargets[_openEndpointFocusIndex];
-
-        var matchingPart = Project.Parts.FirstOrDefault(p => p.Id == target.PartId);
-        if (matchingPart is not null)
-        {
-            SelectedPart = matchingPart;
-        }
-
-        ActiveViewportKey = target.Plane switch
-        {
-            ViewPlane.TopXY => ViewportTopXY,
-            ViewPlane.SideXZ => ViewportSideXZ,
-            ViewPlane.FrontYZ => ViewportFrontYZ,
-            _ => ActiveViewportKey
-        };
-
-        FocusRequested?.Invoke(this, (target.Plane, target.Warning.Endpoint.Position));
-    }
-
     public static string GetDefaultPartName(PartKind kind) => kind switch
     {
         PartKind.Fuselage => "Fuselage",
@@ -711,6 +695,197 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         SelectedPart = Project.Parts.FirstOrDefault(p => p.Id == newPart.Id);
     }
 
+    public void AddSymmetricNacelleOrBoom(string? name = null)
+    {
+        var count = Project.Parts.Count(static p => p is FuselagePart f && f.Role == PartRole.Auxiliary);
+        var trimmedName = string.IsNullOrWhiteSpace(name)
+            ? (count == 0 ? "Nacelle" : $"Nacelle {count + 1}")
+            : name.Trim();
+
+        var newPart = new FuselagePart
+        {
+            Name = trimmedName,
+            Kind = PartKind.Fuselage,
+            Role = PartRole.Auxiliary,
+            Symmetry = true,
+            Origin = new Point3D(120.0, 150.0, 0.0),
+            Stations =
+            [
+                new FuselageStation(0.0, SectionPresetKind.Ellipse, 24.0, 12.0, 12.0),
+                new FuselageStation(40.0, SectionPresetKind.Circle, 30.0, 15.0, 15.0),
+                new FuselageStation(180.0, SectionPresetKind.Circle, 20.0, 10.0, 10.0)
+            ]
+        };
+        newPart.Validate();
+
+        var baseProject = Session.CurrentProject;
+        var updatedProject = baseProject with
+        {
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+            Parts = [.. baseProject.Parts, newPart]
+        };
+        updatedProject.Validate();
+
+        _previewProject = null;
+        Session.ApplyLocalEdit(updatedProject, $"ナセル/ブーム追加: {trimmedName}");
+        SelectedPart = Project.Parts.FirstOrDefault(p => p.Id == newPart.Id);
+    }
+
+    public void AddTwinVTail(string? name = null)
+    {
+        var count = Project.Parts.Count(static p => p is WingPart w && w.Kind == PartKind.VTail && w.Symmetry && Math.Abs(w.Origin.Y) > 1e-6);
+        var trimmedName = string.IsNullOrWhiteSpace(name)
+            ? (count == 0 ? "TwinVTail" : $"TwinVTail {count + 1}")
+            : name.Trim();
+
+        var newPart = new WingPart
+        {
+            Name = trimmedName,
+            Kind = PartKind.VTail,
+            Role = PartRole.VerticalTail,
+            Symmetry = true,
+            Origin = new Point3D(365.0, 130.0, 12.0),
+            PlateThicknessMm = WingPart.DefaultPlateThicknessMm,
+            Sections =
+            [
+                new WingSection(0.0, 80.0, 0.0),
+                new WingSection(100.0, 50.0, 20.0)
+            ]
+        };
+        newPart.Validate();
+
+        var baseProject = Session.CurrentProject;
+        var updatedProject = baseProject with
+        {
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+            Parts = [.. baseProject.Parts, newPart]
+        };
+        updatedProject.Validate();
+
+        _previewProject = null;
+        Session.ApplyLocalEdit(updatedProject, $"双尾翼追加: {trimmedName}");
+        SelectedPart = Project.Parts.FirstOrDefault(p => p.Id == newPart.Id);
+    }
+
+    public void SetPartSymmetry(Guid partId, bool symmetry)
+    {
+        var baseProject = Session.CurrentProject;
+        var idx = -1;
+        for (var i = 0; i < baseProject.Parts.Count; i++)
+        {
+            if (baseProject.Parts[i].Id == partId)
+            {
+                idx = i;
+                break;
+            }
+        }
+
+        if (idx < 0)
+        {
+            return;
+        }
+
+        var target = baseProject.Parts[idx];
+        if (target.Symmetry == symmetry)
+        {
+            return;
+        }
+
+        PlanePart updatedPart = target switch
+        {
+            FuselagePart fuselage => fuselage with { Symmetry = symmetry },
+            WingPart wing => wing with { Symmetry = symmetry },
+            CustomPart custom => custom with { Symmetry = symmetry },
+            _ => target
+        };
+        updatedPart.Validate();
+
+        var parts = baseProject.Parts.ToArray();
+        parts[idx] = updatedPart;
+        var updatedProject = baseProject with
+        {
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+            Parts = parts
+        };
+        updatedProject.Validate();
+
+        _previewProject = null;
+        Session.ApplyLocalEdit(updatedProject, $"左右対称を変更: {target.Name}");
+    }
+
+    public void UpdateWeightSettings(WeightSettings newSettings, string description = "重量・推進設定を更新")
+    {
+        ArgumentNullException.ThrowIfNull(newSettings);
+        newSettings.Validate();
+
+        var baseProject = Session.CurrentProject;
+        var updatedProject = baseProject with
+        {
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+            WeightSettings = newSettings
+        };
+        updatedProject.Validate();
+
+        _previewProject = null;
+        Session.ApplyLocalEdit(updatedProject, description);
+    }
+
+    public void RenameProject(string newName)
+    {
+        var baseProject = Session.CurrentProject;
+        var trimmed = (newName ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            throw new ArgumentException("プロジェクト名は空にできません。", nameof(newName));
+        }
+
+        if (string.Equals(baseProject.Name, trimmed, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var updatedProject = PartDimensionEditor.RenameProject(baseProject, trimmed);
+        _previewProject = null;
+        Session.ApplyLocalEdit(updatedProject, $"プロジェクト名変更: {baseProject.Name} → {trimmed}");
+    }
+
+    public void RenamePart(Guid partId, string newName)
+    {
+        var baseProject = Session.CurrentProject;
+        var target = baseProject.Parts.FirstOrDefault(p => p.Id == partId)
+            ?? throw new KeyNotFoundException($"パーツ (ID: {partId}) が見つかりません。");
+
+        var trimmed = (newName ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            throw new ArgumentException("パーツ名は空にできません。", nameof(newName));
+        }
+
+        if (string.Equals(target.Name, trimmed, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var updatedProject = PartDimensionEditor.RenamePart(baseProject, partId, trimmed);
+        _previewProject = null;
+        Session.ApplyLocalEdit(updatedProject, $"パーツ名変更: {target.Name} → {trimmed}");
+        SelectedPart = Project.Parts.FirstOrDefault(p => p.Id == partId);
+    }
+
+    public IReadOnlyList<HistoryEntryMetadata> ListHistory(string filePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        _historyRepository ??= new ProjectRepository();
+        return _historyRepository.ListHistory(filePath);
+    }
+
+    public HistoryListResult ListHistoryByProjectId(string filePath, Guid projectId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
+        _historyRepository ??= new ProjectRepository();
+        return _historyRepository.ListHistoryByProjectId(filePath, projectId);
+    }
+
     public void DeleteSelectedPart()
     {
         var target = SelectedPart;
@@ -720,32 +895,12 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         }
 
         var baseProject = Session.CurrentProject;
-        var remainingParts = baseProject.Parts.Where(p => p.Id != target.Id).ToArray();
-        if (remainingParts.Length == baseProject.Parts.Count)
+        if (!baseProject.Parts.Any(p => p.Id == target.Id))
         {
             return;
         }
 
-        var mapping = baseProject.AeroEdgeMapping;
-        if (mapping is not null)
-        {
-            mapping = mapping with
-            {
-                MainWingId = mapping.MainWingId == target.Id ? null : mapping.MainWingId,
-                HTailId = mapping.HTailId == target.Id ? null : mapping.HTailId,
-                VTailId = mapping.VTailId == target.Id ? null : mapping.VTailId,
-                FuselageId = mapping.FuselageId == target.Id ? null : mapping.FuselageId
-            };
-        }
-
-        var updatedProject = baseProject with
-        {
-            UpdatedAtUtc = DateTimeOffset.UtcNow,
-            Parts = remainingParts,
-            AeroEdgeMapping = mapping
-        };
-        updatedProject.Validate();
-
+        var updatedProject = PartDimensionEditor.DeletePart(baseProject, target.Id);
         _previewProject = null;
         Session.ApplyLocalEdit(updatedProject, $"パーツ削除: {target.Name}");
     }
@@ -856,6 +1011,74 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         return resolvedIndex;
     }
 
+    public int UpdateWingDimensions(
+        Guid partId,
+        Point3D newOrigin,
+        int sectionIndex,
+        WingSection updatedSection,
+        Guid? airfoilId = null,
+        double? plateThicknessMm = null,
+        bool updateAirfoilAndThickness = false,
+        WingFilletConfig? wingFillet = null,
+        bool updateWingFillet = false)
+    {
+        ArgumentNullException.ThrowIfNull(updatedSection);
+
+        var updatedProject = PartDimensionEditor.UpdateWingOriginAndSection(
+            Session.CurrentProject,
+            partId,
+            newOrigin,
+            sectionIndex,
+            updatedSection,
+            out var resolvedIndex);
+
+        if (updateAirfoilAndThickness)
+        {
+            updatedProject = PartDimensionEditor.SetWingAirfoilAndPlateThickness(
+                updatedProject,
+                partId,
+                airfoilId,
+                plateThicknessMm);
+        }
+
+        if (updateWingFillet)
+        {
+            wingFillet?.Validate();
+            var wingIndex = -1;
+            WingPart? targetWing = null;
+            for (var i = 0; i < updatedProject.Parts.Count; i++)
+            {
+                if (updatedProject.Parts[i].Id == partId)
+                {
+                    wingIndex = i;
+                    targetWing = updatedProject.Parts[i] as WingPart;
+                    break;
+                }
+            }
+
+            if (wingIndex < 0 || targetWing is null)
+            {
+                throw new InvalidOperationException("指定されたパーツは WingPart ではありません。");
+            }
+
+            var updatedWing = targetWing with { WingFillet = wingFillet };
+            updatedWing.Validate();
+            var parts = updatedProject.Parts.ToArray();
+            parts[wingIndex] = updatedWing;
+            updatedProject = updatedProject with
+            {
+                UpdatedAtUtc = DateTimeOffset.UtcNow,
+                Parts = parts
+            };
+            updatedProject.Validate();
+        }
+
+        _previewProject = null;
+        Session.ApplyLocalEdit(updatedProject, "翼寸法編集");
+        SelectedPart = Project.Parts.FirstOrDefault(p => p.Id == partId);
+        return resolvedIndex;
+    }
+
     public int AddWingSection(Guid partId, int afterIndex)
     {
         var updatedProject = PartDimensionEditor.AddWingSection(
@@ -880,189 +1103,6 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         _previewProject = null;
         Session.ApplyLocalEdit(updatedProject, "翼セクション削除");
         SelectedPart = Project.Parts.FirstOrDefault(p => p.Id == partId);
-    }
-
-    public void AddSegmentToSelectedOrNewCustomPart(ViewPlane view, Segment2D segment)
-    {
-        ArgumentNullException.ThrowIfNull(segment);
-        if (!Enum.IsDefined(view))
-        {
-            throw new ArgumentOutOfRangeException(nameof(view), view, "Invalid ViewPlane.");
-        }
-
-        segment.Validate();
-
-        var segmentsToAdd = new List<Segment2D>(2) { segment };
-        if (SymmetryDrawEnabled && view != ViewPlane.SideXZ && !IsOnSymmetryAxis(view, segment))
-        {
-            var mirrored = SnapEngine.MirrorSegmentsForView([segment], view, symmetryAxis: 0.0);
-            segmentsToAdd.AddRange(mirrored);
-        }
-
-        var baseProject = Session.CurrentProject;
-        CustomPart? existingTarget = SelectedPart is CustomPart selectedCustom && selectedCustom.Plane == view
-            ? baseProject.Parts.OfType<CustomPart>().FirstOrDefault(p => p.Id == selectedCustom.Id)
-            : null;
-
-        PlanePart[] updatedParts;
-        Guid targetPartId;
-        var deferredOpenLoopWarning = false;
-
-        if (existingTarget is not null)
-        {
-            var updatedSegments = new Segment2D[existingTarget.Segments.Count + segmentsToAdd.Count];
-            for (var i = 0; i < existingTarget.Segments.Count; i++)
-            {
-                updatedSegments[i] = existingTarget.Segments[i];
-            }
-            for (var i = 0; i < segmentsToAdd.Count; i++)
-            {
-                updatedSegments[existingTarget.Segments.Count + i] = segmentsToAdd[i];
-            }
-
-            var enforceClosedLoop = existingTarget.RequireClosedLoop || _deferredClosedLoopPartIds.Contains(existingTarget.Id);
-            var effectiveRequireClosedLoop = enforceClosedLoop;
-            if (enforceClosedLoop)
-            {
-                var loopValidation = ClosedLoopValidator.Validate(updatedSegments);
-                if (loopValidation.IsClosed)
-                {
-                    _deferredClosedLoopPartIds.Remove(existingTarget.Id);
-                }
-                else
-                {
-                    _deferredClosedLoopPartIds.Add(existingTarget.Id);
-                    effectiveRequireClosedLoop = false;
-                    deferredOpenLoopWarning = true;
-                }
-            }
-
-            var updatedCustom = existingTarget with
-            {
-                Segments = updatedSegments,
-                RequireClosedLoop = effectiveRequireClosedLoop
-            };
-            updatedCustom.Validate();
-            targetPartId = updatedCustom.Id;
-            updatedParts = baseProject.Parts
-                .Select(p => p.Id == updatedCustom.Id ? updatedCustom : p)
-                .ToArray();
-        }
-        else
-        {
-            var customName = $"Sketch_{view}";
-            var createdCustom = new CustomPart
-            {
-                Name = customName,
-                Kind = PartKind.Custom,
-                Role = PartRole.None,
-                Symmetry = SymmetryDrawEnabled,
-                Plane = view,
-                Segments = segmentsToAdd.ToArray()
-            };
-            createdCustom.Validate();
-            targetPartId = createdCustom.Id;
-            updatedParts = [.. baseProject.Parts, createdCustom];
-        }
-
-        var updatedProject = baseProject with
-        {
-            UpdatedAtUtc = DateTimeOffset.UtcNow,
-            Parts = updatedParts
-        };
-        updatedProject.Validate();
-
-        _previewProject = null;
-        Session.ApplyLocalEdit(updatedProject, $"セグメント追加 ({view})");
-        SelectedPart = Project.Parts.FirstOrDefault(p => p.Id == targetPartId);
-
-        if (deferredOpenLoopWarning && existingTarget is not null)
-        {
-            StatusConstraintText = $"警告: '{existingTarget.Name}' は閉ループ未閉合です（作図継続中）";
-        }
-    }
-
-    /// <summary>
-    /// 指定ビュー上で制御点をドラッグし、第3軸を厳密に不変に保ったまま 3D モデルを更新してセッションへコミットする。
-    /// </summary>
-    public Point3D DragControlPoint(ViewPlane view, string pointId, Point2D newViewPos) =>
-        DragControlPointCore(view, pointId, newViewPos, commitToSession: true);
-
-    /// <summary>
-    /// マウスドラッグ中のライブプレビュー用（Undo スタックへ積まずに表示のみ更新し、終了時に <see cref="CommitPendingDrag"/> で確定する）。
-    /// </summary>
-    public Point3D PreviewDragControlPoint(ViewPlane view, string pointId, Point2D newViewPos) =>
-        DragControlPointCore(view, pointId, newViewPos, commitToSession: false);
-
-    public void CommitPendingDrag(string description = "制御点ドラッグ")
-    {
-        if (_previewProject is null)
-        {
-            return;
-        }
-
-        var finalProject = _previewProject;
-        _previewProject = null;
-        Session.ApplyLocalEdit(finalProject, description);
-    }
-
-    public void CancelPendingDrag()
-    {
-        if (_previewProject is null)
-        {
-            return;
-        }
-
-        _previewProject = null;
-        RefreshFromSessionCore(raiseProjectChanged: true);
-    }
-
-    private Point3D DragControlPointCore(ViewPlane view, string pointId, Point2D newViewPos, bool commitToSession)
-    {
-        NumericGuards.EnsureFinite(newViewPos, nameof(newViewPos));
-        if (string.IsNullOrWhiteSpace(pointId))
-        {
-            throw new ArgumentException("Control point id must not be empty.", nameof(pointId));
-        }
-
-        var sourceProject = _previewProject ?? _currentProject;
-        var sourcePoints = BuildControlPoints(sourceProject);
-        var existing = sourcePoints.FirstOrDefault(p => p.Id == pointId);
-        if (existing is null)
-        {
-            if (!commitToSession)
-            {
-                CancelPendingDrag();
-                return Point3D.Zero;
-            }
-
-            throw new KeyNotFoundException($"Control point '{pointId}' was not found.");
-        }
-
-        // ViewProjection.SetViewCoordinates により第3軸を厳密に保持する
-        var rawProjected = ViewProjection.SetViewCoordinates(existing.Position, view, newViewPos);
-        var constrained = ApplyDomainClamping(sourceProject, pointId, existing.Position, view, rawProjected);
-
-        var updatedProject = ApplyControlPointToProject(sourceProject, pointId, constrained, sourceProject.Revision);
-        updatedProject.Validate();
-
-        _selectedControlPointId = pointId;
-        SetConstraintHint(view, existing.Label);
-
-        if (commitToSession)
-        {
-            _previewProject = null;
-            Session.ApplyLocalEdit(updatedProject, $"制御点移動 ({existing.Label})");
-            OnPropertyChanged(nameof(SelectedControlPointId));
-        }
-        else
-        {
-            _previewProject = updatedProject;
-            RefreshPreviewFromProject(updatedProject, raiseProjectChanged: true);
-            OnPropertyChanged(nameof(SelectedControlPointId));
-        }
-
-        return constrained;
     }
 
     public void GenerateAndAssignNaca4(string code)
@@ -1242,31 +1282,6 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         });
     }
 
-    private static bool IsOnSymmetryAxis(ViewPlane view, Segment2D segment)
-    {
-        const double eps = 1e-6;
-        static bool IsZeroCoord(ViewPlane v, Point2D pt) => v switch
-        {
-            ViewPlane.TopXY => Math.Abs(pt.Y) <= eps,
-            ViewPlane.FrontYZ => Math.Abs(pt.X) <= eps,
-            _ => false
-        };
-
-        if (!IsZeroCoord(view, segment.StartPoint)
-            || !IsZeroCoord(view, segment.EndPoint)
-            || !IsZeroCoord(view, segment.MidPoint))
-        {
-            return false;
-        }
-
-        if (segment is CubicBezierSegment2D bez)
-        {
-            return IsZeroCoord(view, bez.P1) && IsZeroCoord(view, bez.P2);
-        }
-
-        return true;
-    }
-
     private void RunOnOwnerContext(Action action)
     {
         if (_ownerSyncContext is not null)
@@ -1412,6 +1427,7 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         OnPropertyChanged(nameof(CurrentSection));
         OnPropertyChanged(nameof(StatusSectionAreaText));
         OnPropertyChanged(nameof(AeroSummary));
+        OnPropertyChanged(nameof(AerodynamicCenterReadoutText));
         OnPropertyChanged(nameof(WeightSummary));
         OnPropertyChanged(nameof(AeroSummaryText));
         OnPropertyChanged(nameof(WeightSummaryText));
@@ -1423,35 +1439,6 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
         if (raiseProjectChanged)
         {
             ProjectChanged?.Invoke(this, EventArgs.Empty);
-        }
-    }
-
-    private void RebuildOpenEndpoints(PlaneProject project)
-    {
-        var targets = new List<OpenEndpointTarget>();
-        foreach (var custom in project.Parts.OfType<CustomPart>())
-        {
-            if (custom.Segments.Count == 0)
-            {
-                continue;
-            }
-
-            var validation = ClosedLoopValidator.Validate(custom.Segments);
-            foreach (var warning in validation.OpenEndpoints)
-            {
-                targets.Add(new OpenEndpointTarget(custom.Plane, custom.Id, warning));
-            }
-        }
-
-        _openEndpointTargets = targets;
-        _openEndpointWarnings = targets.Select(static t => t.Warning).ToArray();
-        if (_openEndpointTargets.Count == 0)
-        {
-            _openEndpointFocusIndex = -1;
-        }
-        else if (_openEndpointFocusIndex >= _openEndpointTargets.Count)
-        {
-            _openEndpointFocusIndex = -1;
         }
     }
 
@@ -1539,650 +1526,15 @@ public sealed class MainWindowViewModel : INotifyPropertyChanged, IDisposable
             OnPropertyChanged(nameof(WeightSummary));
             OnPropertyChanged(nameof(WeightSummaryText));
             OnPropertyChanged(nameof(AeroSummary));
+            OnPropertyChanged(nameof(AerodynamicCenterReadoutText));
             OnPropertyChanged(nameof(AeroSummaryText));
         }
     }
 
-    private static Point3D ApplyDomainClamping(
-        PlaneProject project,
-        string pointId,
-        Point3D existingPosition,
-        ViewPlane view,
-        Point3D candidate)
+    private static DocumentSessionController CreateDefaultSession(out ProjectRepository repository)
     {
-        if (TryParseFuselagePointId(pointId, out var fuselageId, out var stationIndex))
-        {
-            var fuselage = project.Parts.OfType<FuselagePart>().FirstOrDefault(p => p.Id == fuselageId);
-            if (fuselage is not null && stationIndex >= 0 && stationIndex < fuselage.Stations.Count)
-            {
-                var stations = fuselage.Stations;
-                var strictMinX = stationIndex == 0 ? 0.0 : stations[stationIndex - 1].XMm + 1e-3;
-                var strictMaxX = stationIndex == stations.Count - 1
-                    ? Math.Max(900.0, stations[stationIndex].XMm + 100.0)
-                    : stations[stationIndex + 1].XMm - 1e-3;
-
-                var preferredMinX = stationIndex == 0 ? 0.0 : stations[stationIndex - 1].XMm + 5.0;
-                var preferredMaxX = stationIndex == stations.Count - 1
-                    ? Math.Max(900.0, stations[stationIndex].XMm + 100.0)
-                    : stations[stationIndex + 1].XMm - 5.0;
-
-                double clampedX;
-                if (view is ViewPlane.TopXY or ViewPlane.SideXZ)
-                {
-                    if (preferredMinX <= preferredMaxX)
-                    {
-                        clampedX = Math.Clamp(candidate.X, preferredMinX, preferredMaxX);
-                    }
-                    else if (strictMinX <= strictMaxX)
-                    {
-                        clampedX = Math.Clamp(candidate.X, strictMinX, strictMaxX);
-                    }
-                    else
-                    {
-                        clampedX = existingPosition.X;
-                    }
-                }
-                else
-                {
-                    clampedX = candidate.X;
-                }
-
-                var y = view is ViewPlane.TopXY or ViewPlane.FrontYZ
-                    ? Math.Max(2.0, candidate.Y)
-                    : candidate.Y;
-                var z = view is ViewPlane.SideXZ or ViewPlane.FrontYZ
-                    ? Math.Max(2.0, candidate.Z)
-                    : candidate.Z;
-                return new Point3D(clampedX, y, z);
-            }
-        }
-
-        if (TryParseWingPointId(pointId, out var wingId, out var element))
-        {
-            var wing = project.Parts.OfType<WingPart>().FirstOrDefault(p => p.Id == wingId);
-            if (wing is not null && wing.Sections.Count >= 2)
-            {
-                var root = wing.Sections[0];
-                var tip = wing.Sections[1];
-                var origin = wing.Origin;
-
-                if (wing.Kind == PartKind.VTail)
-                {
-                    var maxTipZ = wing.Sections.Count >= 3
-                        ? origin.Z + wing.Sections[2].SpanPositionMm
-                        : double.PositiveInfinity;
-
-                    switch (element)
-                    {
-                        case "root-le":
-                        {
-                            var rootTeX = origin.X + root.XOffsetMm + root.ChordMm;
-                            var x = view is ViewPlane.TopXY or ViewPlane.SideXZ
-                                ? Math.Min(candidate.X, rootTeX - 10.0)
-                                : candidate.X;
-                            var z = view is ViewPlane.SideXZ or ViewPlane.FrontYZ
-                                ? ClampWithStrictFallback(candidate.Z, origin.Z, origin.Z + tip.SpanPositionMm - 10.0, origin.Z, origin.Z + tip.SpanPositionMm, existingPosition.Z)
-                                : candidate.Z;
-                            return new Point3D(x, candidate.Y, z);
-                        }
-                        case "root-te":
-                        {
-                            var rootLeX = origin.X + root.XOffsetMm;
-                            var x = view is ViewPlane.TopXY or ViewPlane.SideXZ
-                                ? Math.Max(candidate.X, rootLeX + 10.0)
-                                : candidate.X;
-                            var z = view is ViewPlane.SideXZ or ViewPlane.FrontYZ
-                                ? ClampWithStrictFallback(candidate.Z, origin.Z, origin.Z + tip.SpanPositionMm - 10.0, origin.Z, origin.Z + tip.SpanPositionMm, existingPosition.Z)
-                                : candidate.Z;
-                            return new Point3D(x, candidate.Y, z);
-                        }
-                        case "tip-le":
-                        {
-                            var tipTeX = origin.X + tip.XOffsetMm + tip.ChordMm;
-                            var x = view is ViewPlane.TopXY or ViewPlane.SideXZ
-                                ? Math.Min(candidate.X, tipTeX - 10.0)
-                                : candidate.X;
-                            var z = view is ViewPlane.SideXZ or ViewPlane.FrontYZ
-                                ? ClampWithStrictFallback(candidate.Z, origin.Z + root.SpanPositionMm + 10.0, maxTipZ, origin.Z + root.SpanPositionMm, maxTipZ, existingPosition.Z)
-                                : candidate.Z;
-                            return new Point3D(x, candidate.Y, z);
-                        }
-                        case "tip-te":
-                        {
-                            var tipLeX = origin.X + tip.XOffsetMm;
-                            var x = view is ViewPlane.TopXY or ViewPlane.SideXZ
-                                ? Math.Max(candidate.X, tipLeX + 10.0)
-                                : candidate.X;
-                            var z = view is ViewPlane.SideXZ or ViewPlane.FrontYZ
-                                ? ClampWithStrictFallback(candidate.Z, origin.Z + root.SpanPositionMm + 10.0, maxTipZ, origin.Z + root.SpanPositionMm, maxTipZ, existingPosition.Z)
-                                : candidate.Z;
-                            return new Point3D(x, candidate.Y, z);
-                        }
-                    }
-                }
-                else
-                {
-                    var maxTan = Math.Tan(MaxDihedralDeg * Math.PI / 180.0);
-                    var maxTipY = wing.Sections.Count >= 3
-                        ? origin.Y + wing.Sections[2].SpanPositionMm
-                        : double.PositiveInfinity;
-
-                    switch (element)
-                    {
-                        case "root-le":
-                        {
-                            var rootTeX = origin.X + root.XOffsetMm + root.ChordMm;
-                            var x = view is ViewPlane.TopXY or ViewPlane.SideXZ
-                                ? Math.Min(candidate.X, rootTeX - 10.0)
-                                : candidate.X;
-                            var y = view is ViewPlane.TopXY or ViewPlane.FrontYZ
-                                ? ClampWithStrictFallback(candidate.Y, origin.Y, origin.Y + tip.SpanPositionMm - 10.0, origin.Y, origin.Y + tip.SpanPositionMm, existingPosition.Y)
-                                : candidate.Y;
-                            return new Point3D(x, y, candidate.Z);
-                        }
-                        case "root-te":
-                        {
-                            var rootLeX = origin.X + root.XOffsetMm;
-                            var x = view is ViewPlane.TopXY or ViewPlane.SideXZ
-                                ? Math.Max(candidate.X, rootLeX + 10.0)
-                                : candidate.X;
-                            var y = view is ViewPlane.TopXY or ViewPlane.FrontYZ
-                                ? ClampWithStrictFallback(candidate.Y, origin.Y, origin.Y + tip.SpanPositionMm - 10.0, origin.Y, origin.Y + tip.SpanPositionMm, existingPosition.Y)
-                                : candidate.Y;
-                            return new Point3D(x, y, candidate.Z);
-                        }
-                        case "tip-le":
-                        {
-                            var tipTeX = origin.X + tip.XOffsetMm + tip.ChordMm;
-                            var x = view is ViewPlane.TopXY or ViewPlane.SideXZ
-                                ? Math.Min(candidate.X, tipTeX - 10.0)
-                                : candidate.X;
-                            var minYForDihedral = view == ViewPlane.TopXY
-                                ? origin.Y + root.SpanPositionMm + Math.Max(10.0, Math.Abs(existingPosition.Z - origin.Z) / maxTan)
-                                : origin.Y + root.SpanPositionMm + 10.0;
-                            var y = view is ViewPlane.TopXY or ViewPlane.FrontYZ
-                                ? ClampWithStrictFallback(candidate.Y, minYForDihedral, maxTipY, origin.Y + root.SpanPositionMm, maxTipY, existingPosition.Y)
-                                : candidate.Y;
-                            var dy = Math.Max(10.0, (y - origin.Y) - root.SpanPositionMm);
-                            var maxDz = dy * maxTan;
-                            var z = view is ViewPlane.SideXZ or ViewPlane.FrontYZ
-                                ? Math.Clamp(candidate.Z, origin.Z - maxDz, origin.Z + maxDz)
-                                : candidate.Z;
-                            return new Point3D(x, y, z);
-                        }
-                        case "tip-te":
-                        {
-                            var tipLeX = origin.X + tip.XOffsetMm;
-                            var x = view is ViewPlane.TopXY or ViewPlane.SideXZ
-                                ? Math.Max(candidate.X, tipLeX + 10.0)
-                                : candidate.X;
-                            var minYForDihedral = view == ViewPlane.TopXY
-                                ? origin.Y + root.SpanPositionMm + Math.Max(10.0, Math.Abs(existingPosition.Z - origin.Z) / maxTan)
-                                : origin.Y + root.SpanPositionMm + 10.0;
-                            var y = view is ViewPlane.TopXY or ViewPlane.FrontYZ
-                                ? ClampWithStrictFallback(candidate.Y, minYForDihedral, maxTipY, origin.Y + root.SpanPositionMm, maxTipY, existingPosition.Y)
-                                : candidate.Y;
-                            var dy = Math.Max(10.0, (y - origin.Y) - root.SpanPositionMm);
-                            var maxDz = dy * maxTan;
-                            var z = view is ViewPlane.SideXZ or ViewPlane.FrontYZ
-                                ? Math.Clamp(candidate.Z, origin.Z - maxDz, origin.Z + maxDz)
-                                : candidate.Z;
-                            return new Point3D(x, y, z);
-                        }
-                    }
-                }
-            }
-        }
-
-        return candidate;
-    }
-
-    private static double ClampWithStrictFallback(
-        double value,
-        double preferredMin,
-        double preferredMax,
-        double strictMin,
-        double strictMax,
-        double existingValue)
-    {
-        if (preferredMin <= preferredMax)
-        {
-            return ClampSafe(value, preferredMin, preferredMax);
-        }
-
-        if (strictMin <= strictMax)
-        {
-            return ClampSafe(value, strictMin, strictMax);
-        }
-
-        return existingValue;
-    }
-
-    private static double ClampSafe(double value, double min, double max)
-    {
-        if (min > max)
-        {
-            return max;
-        }
-        return Math.Clamp(value, min, max);
-    }
-
-    private static PlaneProject ApplyControlPointToProject(
-        PlaneProject project,
-        string pointId,
-        Point3D newPosition,
-        long nextRevision)
-    {
-        if (TryParseFuselagePointId(pointId, out var fuselageId, out var stationIndex))
-        {
-            var updatedParts = project.Parts.Select(part =>
-                part is FuselagePart fuselage && fuselage.Id == fuselageId
-                    ? UpdateFuselageStation(fuselage, stationIndex, newPosition)
-                    : part).ToArray();
-
-            return project with
-            {
-                Revision = nextRevision,
-                UpdatedAtUtc = DateTimeOffset.UtcNow,
-                Parts = updatedParts
-            };
-        }
-
-        if (TryParseWingPointId(pointId, out var wingId, out var element))
-        {
-            var updatedParts = project.Parts.Select(part =>
-                part is WingPart wing && wing.Id == wingId
-                    ? UpdateWingSection(wing, element, newPosition)
-                    : part).ToArray();
-
-            return project with
-            {
-                Revision = nextRevision,
-                UpdatedAtUtc = DateTimeOffset.UtcNow,
-                Parts = updatedParts
-            };
-        }
-
-        return project;
-    }
-
-    private static FuselagePart UpdateFuselageStation(FuselagePart fuselage, int index, Point3D newPosition)
-    {
-        if (index < 0 || index >= fuselage.Stations.Count)
-        {
-            return fuselage;
-        }
-
-        var updatedStations = fuselage.Stations.Select((station, i) =>
-            i == index
-                ? station with
-                {
-                    XMm = newPosition.X,
-                    WidthMm = newPosition.Y * 2.0,
-                    TopHeightMm = newPosition.Z
-                }
-                : station).ToArray();
-
-        return fuselage with { Stations = updatedStations };
-    }
-
-    private static WingPart UpdateWingSection(WingPart wing, string element, Point3D newPosition)
-    {
-        if (wing.Sections.Count < 2)
-        {
-            return wing;
-        }
-
-        var origin = wing.Origin;
-        var root = wing.Sections[0];
-        var tip = wing.Sections[1];
-        var sections = wing.Sections.ToArray();
-
-        if (wing.Kind == PartKind.VTail)
-        {
-            switch (element)
-            {
-                case "root-le":
-                {
-                    var oldTeX = origin.X + root.XOffsetMm + root.ChordMm;
-                    var newXOffset = newPosition.X - origin.X;
-                    var newChord = Math.Max(10.0, oldTeX - newPosition.X);
-                    var newSpanPos = Math.Max(0.0, newPosition.Z - origin.Z);
-                    var newOrigin = origin with { Y = newPosition.Y };
-                    sections[0] = root with
-                    {
-                        XOffsetMm = newXOffset,
-                        ChordMm = newChord,
-                        SpanPositionMm = newSpanPos
-                    };
-                    return wing with { Origin = newOrigin, Sections = sections };
-                }
-                case "root-te":
-                {
-                    var newChord = Math.Max(10.0, newPosition.X - (origin.X + root.XOffsetMm));
-                    var newSpanPos = Math.Max(0.0, newPosition.Z - origin.Z);
-                    var newOrigin = origin with { Y = newPosition.Y };
-                    sections[0] = root with
-                    {
-                        ChordMm = newChord,
-                        SpanPositionMm = newSpanPos
-                    };
-                    return wing with { Origin = newOrigin, Sections = sections };
-                }
-                case "tip-le":
-                {
-                    var oldTeX = origin.X + tip.XOffsetMm + tip.ChordMm;
-                    var newXOffset = newPosition.X - origin.X;
-                    var newChord = Math.Max(10.0, oldTeX - newPosition.X);
-                    var maxSpanPos = sections.Length >= 3 ? sections[2].SpanPositionMm : double.PositiveInfinity;
-                    var minSpanPos = Math.Min(root.SpanPositionMm + 10.0, maxSpanPos);
-                    var newSpanPos = ClampSafe(newPosition.Z - origin.Z, Math.Max(root.SpanPositionMm, minSpanPos), maxSpanPos);
-                    sections[1] = tip with
-                    {
-                        XOffsetMm = newXOffset,
-                        ChordMm = newChord,
-                        SpanPositionMm = newSpanPos
-                    };
-                    return wing with { Sections = sections };
-                }
-                case "tip-te":
-                {
-                    var newChord = Math.Max(10.0, newPosition.X - (origin.X + tip.XOffsetMm));
-                    var maxSpanPos = sections.Length >= 3 ? sections[2].SpanPositionMm : double.PositiveInfinity;
-                    var minSpanPos = Math.Min(root.SpanPositionMm + 10.0, maxSpanPos);
-                    var newSpanPos = ClampSafe(newPosition.Z - origin.Z, Math.Max(root.SpanPositionMm, minSpanPos), maxSpanPos);
-                    sections[1] = tip with
-                    {
-                        ChordMm = newChord,
-                        SpanPositionMm = newSpanPos
-                    };
-                    return wing with { Sections = sections };
-                }
-                default:
-                    return wing;
-            }
-        }
-
-        switch (element)
-        {
-            case "root-le":
-            {
-                var oldTeX = origin.X + root.XOffsetMm + root.ChordMm;
-                var newXOffset = newPosition.X - origin.X;
-                var newChord = Math.Max(10.0, oldTeX - newPosition.X);
-                var newSpanPos = Math.Max(0.0, newPosition.Y - origin.Y);
-                var newOrigin = origin with { Z = newPosition.Z };
-                sections[0] = root with
-                {
-                    XOffsetMm = newXOffset,
-                    ChordMm = newChord,
-                    SpanPositionMm = newSpanPos
-                };
-                return wing with
-                {
-                    Origin = newOrigin,
-                    Sections = sections
-                };
-            }
-            case "root-te":
-            {
-                var newChord = Math.Max(10.0, newPosition.X - (origin.X + root.XOffsetMm));
-                var newSpanPos = Math.Max(0.0, newPosition.Y - origin.Y);
-                var newOrigin = origin with { Z = newPosition.Z };
-                sections[0] = root with
-                {
-                    ChordMm = newChord,
-                    SpanPositionMm = newSpanPos
-                };
-                return wing with
-                {
-                    Origin = newOrigin,
-                    Sections = sections
-                };
-            }
-            case "tip-le":
-            {
-                var oldTeX = origin.X + tip.XOffsetMm + tip.ChordMm;
-                var newXOffset = newPosition.X - origin.X;
-                var newChord = Math.Max(10.0, oldTeX - newPosition.X);
-                var maxSpanPos = sections.Length >= 3 ? sections[2].SpanPositionMm : double.PositiveInfinity;
-                var minSpanPos = Math.Min(root.SpanPositionMm + 10.0, maxSpanPos);
-                var newSpanPos = ClampSafe(newPosition.Y - origin.Y, Math.Max(root.SpanPositionMm, minSpanPos), maxSpanPos);
-                var dy = newSpanPos - root.SpanPositionMm;
-                var newDihedralDeg = dy > 1e-6
-                    ? Math.Clamp(
-                        Math.Atan2(newPosition.Z - origin.Z, dy) * 180.0 / Math.PI,
-                        -MaxDihedralDeg,
-                        MaxDihedralDeg)
-                    : root.DihedralDeg;
-                sections[0] = root with { DihedralDeg = newDihedralDeg };
-                sections[1] = tip with
-                {
-                    XOffsetMm = newXOffset,
-                    ChordMm = newChord,
-                    SpanPositionMm = newSpanPos,
-                    DihedralDeg = newDihedralDeg
-                };
-                return wing with
-                {
-                    Sections = sections
-                };
-            }
-            case "tip-te":
-            {
-                var newChord = Math.Max(10.0, newPosition.X - (origin.X + tip.XOffsetMm));
-                var maxSpanPos = sections.Length >= 3 ? sections[2].SpanPositionMm : double.PositiveInfinity;
-                var minSpanPos = Math.Min(root.SpanPositionMm + 10.0, maxSpanPos);
-                var newSpanPos = ClampSafe(newPosition.Y - origin.Y, Math.Max(root.SpanPositionMm, minSpanPos), maxSpanPos);
-                var dy = newSpanPos - root.SpanPositionMm;
-                var newDihedralDeg = dy > 1e-6
-                    ? Math.Clamp(
-                        Math.Atan2(newPosition.Z - origin.Z, dy) * 180.0 / Math.PI,
-                        -MaxDihedralDeg,
-                        MaxDihedralDeg)
-                    : root.DihedralDeg;
-                sections[0] = root with { DihedralDeg = newDihedralDeg };
-                sections[1] = tip with
-                {
-                    ChordMm = newChord,
-                    SpanPositionMm = newSpanPos,
-                    DihedralDeg = newDihedralDeg
-                };
-                return wing with
-                {
-                    Sections = sections
-                };
-            }
-            default:
-                return wing;
-        }
-    }
-
-    private static IReadOnlyList<EditableControlPoint> BuildControlPoints(PlaneProject project)
-    {
-        var points = new List<EditableControlPoint>();
-
-        foreach (var fuselage in project.Parts.OfType<FuselagePart>())
-        {
-            string[] stationLabels = ["胴体 機首", "胴体 中央", "胴体 尾部"];
-            for (var i = 0; i < fuselage.Stations.Count; i++)
-            {
-                var st = fuselage.Stations[i];
-                var label = i < stationLabels.Length ? stationLabels[i] : $"{fuselage.Name} St{i}";
-                points.Add(new EditableControlPoint(
-                    FormatFuselagePointId(fuselage.Id, i),
-                    label,
-                    new Point3D(st.XMm, st.WidthMm * 0.5, st.TopHeightMm)));
-            }
-        }
-
-        foreach (var wing in project.Parts.OfType<WingPart>())
-        {
-            if (wing.Sections.Count < 2)
-            {
-                continue;
-            }
-
-            var origin = wing.Origin;
-            var root = wing.Sections[0];
-            var tip = wing.Sections[1];
-
-            if (wing.Kind == PartKind.VTail)
-            {
-                points.Add(new EditableControlPoint(
-                    FormatWingPointId(wing.Id, "root-le"),
-                    $"{wing.Name} 翼根前縁",
-                    new Point3D(origin.X + root.XOffsetMm, origin.Y, origin.Z + root.SpanPositionMm)));
-                points.Add(new EditableControlPoint(
-                    FormatWingPointId(wing.Id, "root-te"),
-                    $"{wing.Name} 翼根後縁",
-                    new Point3D(origin.X + root.XOffsetMm + root.ChordMm, origin.Y, origin.Z + root.SpanPositionMm)));
-                points.Add(new EditableControlPoint(
-                    FormatWingPointId(wing.Id, "tip-le"),
-                    $"{wing.Name} 翼端前縁",
-                    new Point3D(origin.X + tip.XOffsetMm, origin.Y, origin.Z + tip.SpanPositionMm)));
-                points.Add(new EditableControlPoint(
-                    FormatWingPointId(wing.Id, "tip-te"),
-                    $"{wing.Name} 翼端後縁",
-                    new Point3D(origin.X + tip.XOffsetMm + tip.ChordMm, origin.Y, origin.Z + tip.SpanPositionMm)));
-            }
-            else
-            {
-                var dy = tip.SpanPositionMm - root.SpanPositionMm;
-                var tipZ = origin.Z + dy * Math.Tan(root.DihedralDeg * Math.PI / 180.0);
-
-                points.Add(new EditableControlPoint(
-                    FormatWingPointId(wing.Id, "root-le"),
-                    $"{wing.Name} 翼根前縁",
-                    new Point3D(origin.X + root.XOffsetMm, origin.Y + root.SpanPositionMm, origin.Z)));
-                points.Add(new EditableControlPoint(
-                    FormatWingPointId(wing.Id, "root-te"),
-                    $"{wing.Name} 翼根後縁",
-                    new Point3D(origin.X + root.XOffsetMm + root.ChordMm, origin.Y + root.SpanPositionMm, origin.Z)));
-                points.Add(new EditableControlPoint(
-                    FormatWingPointId(wing.Id, "tip-le"),
-                    $"{wing.Name} 翼端前縁",
-                    new Point3D(origin.X + tip.XOffsetMm, origin.Y + tip.SpanPositionMm, tipZ)));
-                points.Add(new EditableControlPoint(
-                    FormatWingPointId(wing.Id, "tip-te"),
-                    $"{wing.Name} 翼端後縁",
-                    new Point3D(origin.X + tip.XOffsetMm + tip.ChordMm, origin.Y + tip.SpanPositionMm, tipZ)));
-            }
-        }
-
-        return points;
-    }
-
-    private static FuselageRenderCache BuildFuselageRenderCache(FuselagePart? fuselage)
-    {
-        if (fuselage is null || fuselage.Stations.Count == 0)
-        {
-            return new FuselageRenderCache([], []);
-        }
-
-        var stations = fuselage.Stations;
-        var xValues = new List<double>(stations.Count + LongitudinalSubdivisionCount + 1);
-        foreach (var st in stations)
-        {
-            xValues.Add(st.XMm);
-        }
-
-        var firstX = stations[0].XMm;
-        var lastX = stations[^1].XMm;
-        if (lastX > firstX)
-        {
-            for (var i = 1; i < LongitudinalSubdivisionCount; i++)
-            {
-                xValues.Add(firstX + (lastX - firstX) * i / LongitudinalSubdivisionCount);
-            }
-        }
-
-        xValues.Sort();
-        var uniqueX = new List<double>(xValues.Count);
-        foreach (var x in xValues)
-        {
-            if (uniqueX.Count == 0 || Math.Abs(x - uniqueX[^1]) > 1e-4)
-            {
-                uniqueX.Add(x);
-            }
-        }
-
-        var longitudinalSamples = new List<FuselageLongitudinalSample>(uniqueX.Count);
-        var contourByX = new Dictionary<double, IReadOnlyList<Point2D>>(uniqueX.Count);
-
-        foreach (var x in uniqueX)
-        {
-            var profile = CrossSectionGenerator.GenerateAtX(fuselage, x, CachedContourSamples);
-            var contour = profile.OuterContour;
-            contourByX[x] = contour;
-
-            if (contour.Count == 0)
-            {
-                longitudinalSamples.Add(new FuselageLongitudinalSample(x, 0.0, 0.0, 0.0, 0.0));
-                continue;
-            }
-
-            var minY = double.PositiveInfinity;
-            var maxY = double.NegativeInfinity;
-            var minZ = double.PositiveInfinity;
-            var maxZ = double.NegativeInfinity;
-            foreach (var p in contour)
-            {
-                if (p.X < minY) minY = p.X;
-                if (p.X > maxY) maxY = p.X;
-                if (p.Y < minZ) minZ = p.Y;
-                if (p.Y > maxZ) maxZ = p.Y;
-            }
-
-            longitudinalSamples.Add(new FuselageLongitudinalSample(x, minY, maxY, minZ, maxZ));
-        }
-
-        var stationContours = new List<IReadOnlyList<Point2D>>(stations.Count);
-        foreach (var st in stations)
-        {
-            var matched = contourByX
-                .FirstOrDefault(kvp => Math.Abs(kvp.Key - st.XMm) <= 1e-4)
-                .Value;
-            stationContours.Add(matched ?? CrossSectionGenerator.GenerateAtX(fuselage, st.XMm, CachedContourSamples).OuterContour);
-        }
-
-        return new FuselageRenderCache(longitudinalSamples, stationContours);
-    }
-
-    private static string FormatFuselagePointId(Guid partId, int stationIndex) =>
-        $"fuselage:{partId:N}:st:{stationIndex}";
-
-    private static string FormatWingPointId(Guid partId, string element) =>
-        $"wing:{partId:N}:{element}";
-
-    private static bool TryParseFuselagePointId(string pointId, out Guid partId, out int stationIndex)
-    {
-        partId = Guid.Empty;
-        stationIndex = -1;
-        var parts = pointId.Split(':');
-        return parts.Length == 4
-               && parts[0] == "fuselage"
-               && parts[2] == "st"
-               && Guid.TryParseExact(parts[1], "N", out partId)
-               && int.TryParse(parts[3], out stationIndex);
-    }
-
-    private static bool TryParseWingPointId(string pointId, out Guid partId, out string element)
-    {
-        partId = Guid.Empty;
-        element = string.Empty;
-        var parts = pointId.Split(':');
-        if (parts.Length == 3 && parts[0] == "wing" && Guid.TryParseExact(parts[1], "N", out partId))
-        {
-            element = parts[2];
-            return true;
-        }
-        return false;
-    }
-
-    private static DocumentSessionController CreateDefaultSession()
-    {
-        var controller = new DocumentSessionController(new ProjectRepository());
+        repository = new ProjectRepository();
+        var controller = new DocumentSessionController(repository);
         controller.NewInMemory(PlaneProject.CreateNew("Untitled"));
         return controller;
     }

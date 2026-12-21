@@ -7,6 +7,7 @@ namespace PlaneDesign.Core.Models;
 /// </summary>
 public readonly record struct Point2D(double X, double Y)
 {
+    [JsonIgnore]
     public bool IsFinite => double.IsFinite(X) && double.IsFinite(Y);
 
     public double DistanceTo(Point2D other)
@@ -29,6 +30,7 @@ public readonly record struct Point2D(double X, double Y)
 /// </summary>
 public readonly record struct Point3D(double X, double Y, double Z)
 {
+    [JsonIgnore]
     public bool IsFinite => double.IsFinite(X) && double.IsFinite(Y) && double.IsFinite(Z);
 
     public static Point3D Zero => new(0.0, 0.0, 0.0);

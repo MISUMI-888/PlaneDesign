@@ -7,6 +7,107 @@ namespace PlaneDesign.Core.Models;
 /// </summary>
 public static class PartDimensionEditor
 {
+    public static PlaneProject DeletePart(PlaneProject project, Guid partId)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+
+        var partIndex = -1;
+        for (var i = 0; i < project.Parts.Count; i++)
+        {
+            if (project.Parts[i].Id == partId)
+            {
+                partIndex = i;
+                break;
+            }
+        }
+
+        if (partIndex < 0)
+        {
+            throw new KeyNotFoundException($"パーツ (ID: {partId}) が見つかりません。");
+        }
+
+        var updatedParts = project.Parts
+            .Where((_, index) => index != partIndex)
+            .ToArray();
+
+        var mapping = project.AeroEdgeMapping;
+        AeroEdgeMappingConfig? updatedMapping = mapping;
+        if (mapping is not null)
+        {
+            updatedMapping = mapping with
+            {
+                MainWingId = mapping.MainWingId == partId ? null : mapping.MainWingId,
+                HTailId = mapping.HTailId == partId ? null : mapping.HTailId,
+                VTailId = mapping.VTailId == partId ? null : mapping.VTailId,
+                FuselageId = mapping.FuselageId == partId ? null : mapping.FuselageId
+            };
+        }
+
+        var updatedProject = project with
+        {
+            Revision = project.Revision + 1,
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+            Parts = updatedParts,
+            AeroEdgeMapping = updatedMapping
+        };
+        updatedProject.Validate();
+        return updatedProject;
+    }
+
+    public static PlaneProject RenamePart(PlaneProject project, Guid partId, string newName)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        if (string.IsNullOrWhiteSpace(newName))
+        {
+            throw new ArgumentException("パーツ名は空にできません。", nameof(newName));
+        }
+
+        var partIndex = -1;
+        for (var i = 0; i < project.Parts.Count; i++)
+        {
+            if (project.Parts[i].Id == partId)
+            {
+                partIndex = i;
+                break;
+            }
+        }
+
+        if (partIndex < 0)
+        {
+            throw new KeyNotFoundException($"パーツ (ID: {partId}) が見つかりません。");
+        }
+
+        var updatedParts = project.Parts.ToArray();
+        updatedParts[partIndex] = updatedParts[partIndex] with { Name = newName.Trim() };
+
+        var updatedProject = project with
+        {
+            Revision = project.Revision + 1,
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+            Parts = updatedParts
+        };
+        updatedProject.Validate();
+        return updatedProject;
+    }
+
+    public static PlaneProject RenameProject(PlaneProject project, string newName)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        if (string.IsNullOrWhiteSpace(newName))
+        {
+            throw new ArgumentException("プロジェクト名は空にできません。", nameof(newName));
+        }
+
+        var updatedProject = project with
+        {
+            Revision = project.Revision + 1,
+            UpdatedAtUtc = DateTimeOffset.UtcNow,
+            Name = newName.Trim()
+        };
+        updatedProject.Validate();
+        return updatedProject;
+    }
+
     public static PlaneProject UpdateFuselageOriginAndStation(
         PlaneProject project,
         Guid partId,
@@ -43,7 +144,11 @@ public static class PartDimensionEditor
         var updatedFuselage = fuselage with
         {
             Origin = newOrigin,
-            Stations = indexed.Select(item => item.Station).ToArray()
+            Stations = indexed.Select(item => item.Station).ToArray(),
+            CenterlineZ = [],
+            WidthProfile = [],
+            TopProfile = [],
+            BottomProfile = []
         };
         updatedFuselage.Validate();
 
@@ -63,7 +168,14 @@ public static class PartDimensionEditor
         {
             var initial = new FuselageStation(0.0, SectionPresetKind.Ellipse, 30.0, 18.0, 16.0);
             addedStationIndex = 0;
-            var updatedEmpty = fuselage with { Stations = [initial] };
+            var updatedEmpty = fuselage with
+            {
+                Stations = [initial],
+                CenterlineZ = [],
+                WidthProfile = [],
+                TopProfile = [],
+                BottomProfile = []
+            };
             updatedEmpty.Validate();
             return ReplacePart(project, partIndex, updatedEmpty);
         }
@@ -108,7 +220,14 @@ public static class PartDimensionEditor
         addedStationIndex = clampedIndex + 1;
         list.Insert(addedStationIndex, inserted);
 
-        var updated = fuselage with { Stations = list };
+        var updated = fuselage with
+        {
+            Stations = list,
+            CenterlineZ = [],
+            WidthProfile = [],
+            TopProfile = [],
+            BottomProfile = []
+        };
         updated.Validate();
         return ReplacePart(project, partIndex, updated);
     }
@@ -134,7 +253,14 @@ public static class PartDimensionEditor
         var list = fuselage.Stations.ToList();
         list.RemoveAt(stationIndex);
 
-        var updated = fuselage with { Stations = list };
+        var updated = fuselage with
+        {
+            Stations = list,
+            CenterlineZ = [],
+            WidthProfile = [],
+            TopProfile = [],
+            BottomProfile = []
+        };
         updated.Validate();
         return ReplacePart(project, partIndex, updated);
     }

@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text.Json.Serialization;
 using PlaneDesign.Core.Geometry;
 
@@ -113,17 +114,46 @@ public abstract record PlanePart
     }
 }
 
-public sealed record FuselageStation(
-    double XMm,
-    SectionPresetKind Preset,
-    double WidthMm,
-    double TopHeightMm,
-    double BottomHeightMm,
-    double CornerRadiusMm = 0.0,
-    double TopWidthRatio = 1.0,
-    StationInterpolationMode Interpolation = StationInterpolationMode.Linear,
-    IReadOnlyList<Point2D>? CustomContour = null)
+public sealed record FuselageStation
 {
+    public FuselageStation(
+        double XMm,
+        SectionPresetKind Preset,
+        double WidthMm,
+        double TopHeightMm,
+        double BottomHeightMm,
+        double CornerRadiusMm = 0.0,
+        double TopWidthRatio = 1.0,
+        StationInterpolationMode Interpolation = StationInterpolationMode.Linear,
+        IReadOnlyList<Point2D>? CustomContour = null)
+    {
+        this.XMm = XMm;
+        this.Preset = Preset;
+        this.WidthMm = WidthMm;
+        this.TopHeightMm = TopHeightMm;
+        this.BottomHeightMm = BottomHeightMm;
+        this.CornerRadiusMm = CornerRadiusMm;
+        this.TopWidthRatio = TopWidthRatio;
+        this.Interpolation = Interpolation;
+        _customContour = CustomContour is null ? null : ImmutableArray.CreateRange(CustomContour);
+    }
+
+    public double XMm { get; init; }
+    public SectionPresetKind Preset { get; init; }
+    public double WidthMm { get; init; }
+    public double TopHeightMm { get; init; }
+    public double BottomHeightMm { get; init; }
+    public double CornerRadiusMm { get; init; }
+    public double TopWidthRatio { get; init; }
+    public StationInterpolationMode Interpolation { get; init; }
+
+    private IReadOnlyList<Point2D>? _customContour;
+    public IReadOnlyList<Point2D>? CustomContour
+    {
+        get => _customContour;
+        init => _customContour = value is null ? null : ImmutableArray.CreateRange(value);
+    }
+
     public void Validate()
     {
         NumericGuards.EnsureFinite(XMm, nameof(XMm));
@@ -197,12 +227,49 @@ public sealed record FuselageFilletConfig(
 
 public sealed record FuselagePart : PlanePart
 {
-    public IReadOnlyList<Point2D> CenterlineZ { get; init; } = [];
-    public IReadOnlyList<Point2D> WidthProfile { get; init; } = [];
-    public IReadOnlyList<Point2D> TopProfile { get; init; } = [];
-    public IReadOnlyList<Point2D> BottomProfile { get; init; } = [];
-    public IReadOnlyList<FuselageStation> Stations { get; init; } = [];
-    public IReadOnlyList<HollowZone> HollowZones { get; init; } = [];
+    private IReadOnlyList<Point2D> _centerlineZ = ImmutableArray<Point2D>.Empty;
+    private IReadOnlyList<Point2D> _widthProfile = ImmutableArray<Point2D>.Empty;
+    private IReadOnlyList<Point2D> _topProfile = ImmutableArray<Point2D>.Empty;
+    private IReadOnlyList<Point2D> _bottomProfile = ImmutableArray<Point2D>.Empty;
+    private IReadOnlyList<FuselageStation> _stations = ImmutableArray<FuselageStation>.Empty;
+    private IReadOnlyList<HollowZone> _hollowZones = ImmutableArray<HollowZone>.Empty;
+
+    public IReadOnlyList<Point2D> CenterlineZ
+    {
+        get => _centerlineZ;
+        init => _centerlineZ = value is null ? null! : ImmutableArray.CreateRange(value);
+    }
+
+    public IReadOnlyList<Point2D> WidthProfile
+    {
+        get => _widthProfile;
+        init => _widthProfile = value is null ? null! : ImmutableArray.CreateRange(value);
+    }
+
+    public IReadOnlyList<Point2D> TopProfile
+    {
+        get => _topProfile;
+        init => _topProfile = value is null ? null! : ImmutableArray.CreateRange(value);
+    }
+
+    public IReadOnlyList<Point2D> BottomProfile
+    {
+        get => _bottomProfile;
+        init => _bottomProfile = value is null ? null! : ImmutableArray.CreateRange(value);
+    }
+
+    public IReadOnlyList<FuselageStation> Stations
+    {
+        get => _stations;
+        init => _stations = value is null ? null! : ImmutableArray.CreateRange(value);
+    }
+
+    public IReadOnlyList<HollowZone> HollowZones
+    {
+        get => _hollowZones;
+        init => _hollowZones = value is null ? null! : ImmutableArray.CreateRange(value);
+    }
+
     public FuselageFilletConfig FilletConfig { get; init; } = new();
 
     public override void Validate()
@@ -332,7 +399,14 @@ public sealed record WingPart : PlanePart
 {
     public const double DefaultPlateThicknessMm = 3.0;
 
-    public IReadOnlyList<WingSection> Sections { get; init; } = [];
+    private IReadOnlyList<WingSection> _sections = ImmutableArray<WingSection>.Empty;
+
+    public IReadOnlyList<WingSection> Sections
+    {
+        get => _sections;
+        init => _sections = value is null ? null! : ImmutableArray.CreateRange(value);
+    }
+
     public SpanEditMode SpanEditMode { get; init; } = SpanEditMode.ProjectedSpan;
     public WingFilletConfig? WingFillet { get; init; }
 
@@ -381,7 +455,13 @@ public sealed record WingPart : PlanePart
 public sealed record CustomPart : PlanePart
 {
     public ViewPlane Plane { get; init; } = ViewPlane.TopXY;
-    public IReadOnlyList<Segment2D> Segments { get; init; } = [];
+
+    private IReadOnlyList<Segment2D> _segments = ImmutableArray<Segment2D>.Empty;
+    public IReadOnlyList<Segment2D> Segments
+    {
+        get => _segments;
+        init => _segments = value is null ? null! : ImmutableArray.CreateRange(value);
+    }
     public bool IsAuxiliary { get; init; }
     public bool RequireClosedLoop { get; init; }
 

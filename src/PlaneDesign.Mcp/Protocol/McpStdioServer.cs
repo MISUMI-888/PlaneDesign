@@ -10,7 +10,12 @@ public sealed class McpStdioServer
 {
     public const int MaxLineBytes = 16 * 1024 * 1024;
     private const int ReadBufferChars = 8192;
-    private const string ProtocolVersion = "2024-11-05";
+    private const string DefaultProtocolVersion = "2024-11-05";
+    private static readonly HashSet<string> SupportedProtocolVersions = new(StringComparer.Ordinal)
+    {
+        "2024-11-05",
+        "2025-03-26"
+    };
 
     private const int ParseErrorCode = -32700;
     private const int InvalidRequestCode = -32600;
@@ -289,8 +294,9 @@ public sealed class McpStdioServer
                     return SerializeError(id, InvalidParamsCode, "Invalid params", "Field 'params' must be a JSON object or null.");
                 }
 
+                var negotiatedProtocolVersion = ResolveProtocolVersion(hasParams, paramsElement);
                 var initResult = new McpInitializeResult(
-                    ProtocolVersion,
+                    negotiatedProtocolVersion,
                     new McpCapabilities(new McpToolsCapability()),
                     new McpServerInfo(_serverName, _serverVersion));
                 return SerializeSuccess(id, initResult);
@@ -341,6 +347,26 @@ public sealed class McpStdioServer
 
     private static bool HasInvalidOptionalObjectParams(bool hasParams, JsonElement paramsElement) =>
         hasParams && paramsElement.ValueKind is not (JsonValueKind.Object or JsonValueKind.Null);
+
+    private static string ResolveProtocolVersion(bool hasParams, JsonElement paramsElement)
+    {
+        if (!hasParams || paramsElement.ValueKind != JsonValueKind.Object)
+        {
+            return DefaultProtocolVersion;
+        }
+
+        if (paramsElement.TryGetProperty("protocolVersion", out var versionElement)
+            && versionElement.ValueKind == JsonValueKind.String)
+        {
+            var requested = versionElement.GetString();
+            if (requested is not null && SupportedProtocolVersions.Contains(requested))
+            {
+                return requested;
+            }
+        }
+
+        return DefaultProtocolVersion;
+    }
 
     private string? HandleToolsCall(
         bool hasId,

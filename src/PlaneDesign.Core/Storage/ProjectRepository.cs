@@ -158,7 +158,8 @@ public sealed partial class ProjectRepository
         string path,
         PlaneProject updatedProject,
         long expectedRevision,
-        string operationSource = "GUI:Save")
+        string operationSource = "GUI:Save",
+        bool allowRecreateIfDeleted = false)
     {
         ArgumentNullException.ThrowIfNull(updatedProject);
 
@@ -167,22 +168,44 @@ public sealed partial class ProjectRepository
 
         using var projectLock = ProjectLock.Acquire(normalizedPath);
 
-        var current = ReadAndDeserializeUnderLock(normalizedPath);
-        if (current.Project.Revision != expectedRevision)
+        var fileExists = File.Exists(normalizedPath);
+        if (!fileExists && !allowRecreateIfDeleted)
         {
-            throw new RevisionConflictException(
-                expectedRevision,
-                current.Project.Revision,
-                GetLastModifiedUtc(normalizedPath));
+            // allowRecreateIfDeleted が false のときの既存動作 (FileNotFoundException) を維持
+            throw new FileNotFoundException($"Project file not found: '{normalizedPath}'.", normalizedPath);
         }
 
-        var projectToSave = updatedProject with
+        PlaneProject projectToSave;
+        if (fileExists)
         {
-            SchemaVersion = PlaneProject.CurrentSchemaVersion,
-            ProjectId = current.Project.ProjectId,
-            Revision = current.Project.Revision + 1,
-            UpdatedAtUtc = DateTimeOffset.UtcNow
-        };
+            var current = ReadAndDeserializeUnderLock(normalizedPath);
+            if (current.Project.Revision != expectedRevision)
+            {
+                throw new RevisionConflictException(
+                    expectedRevision,
+                    current.Project.Revision,
+                    GetLastModifiedUtc(normalizedPath));
+            }
+
+            projectToSave = updatedProject with
+            {
+                SchemaVersion = PlaneProject.CurrentSchemaVersion,
+                ProjectId = current.Project.ProjectId,
+                Revision = current.Project.Revision + 1,
+                UpdatedAtUtc = DateTimeOffset.UtcNow
+            };
+        }
+        else
+        {
+            projectToSave = updatedProject with
+            {
+                SchemaVersion = PlaneProject.CurrentSchemaVersion,
+                ProjectId = updatedProject.ProjectId,
+                Revision = expectedRevision + 1,
+                UpdatedAtUtc = DateTimeOffset.UtcNow
+            };
+        }
+
         projectToSave.Validate();
 
         var utf8Bytes = SerializeToUtf8Bytes(projectToSave);
@@ -190,7 +213,15 @@ public sealed partial class ProjectRepository
 
         _ = GetHistoryDirectory(normalizedPath, projectToSave.ProjectId);
 
-        AtomicFileWriter.ReplaceExistingFileAtomically(normalizedPath, utf8Bytes);
+        if (fileExists)
+        {
+            AtomicFileWriter.ReplaceExistingFileAtomically(normalizedPath, utf8Bytes);
+        }
+        else
+        {
+            EnsureParentDirectoryExists(normalizedPath);
+            AtomicFileWriter.WriteNewFileAtomically(normalizedPath, utf8Bytes);
+        }
 
         var warnings = new List<string>();
         var entryId = RecordHistoryAndTrim(normalizedPath, projectToSave, effectiveSource, warnings);
@@ -566,21 +597,15 @@ public sealed partial class ProjectRepository
         {
             try
             {
-                var envelope = ReadHistorySnapshot(filePath);
-                if (envelope.ProjectId != projectId)
+                var metadata = ReadHistoryMetadataOnly(filePath);
+                if (metadata.ProjectId != projectId)
                 {
                     warnings.Add(
-                        $"Skipped history snapshot '{Path.GetFileName(filePath)}' because its projectId '{envelope.ProjectId}' does not match '{projectId}'.");
+                        $"Skipped history snapshot '{Path.GetFileName(filePath)}' because its projectId '{metadata.ProjectId}' does not match '{projectId}'.");
                     continue;
                 }
 
-                entries.Add(new HistoryEntryMetadata(
-                    envelope.EntryId,
-                    envelope.ProjectId,
-                    envelope.Revision,
-                    envelope.TimestampUtc,
-                    envelope.OperationSource,
-                    Path.GetFileName(filePath)));
+                entries.Add(metadata);
             }
             catch (ProjectCorruptedException ex)
             {
@@ -752,12 +777,12 @@ public sealed partial class ProjectRepository
                 var fileName = Path.GetFileName(filePath);
                 try
                 {
-                    var envelope = ReadHistorySnapshot(filePath);
+                    var metadata = ReadHistoryMetadataOnly(filePath);
                     candidates.Add(new TrimCandidate(
                         filePath,
                         fileName,
-                        envelope.Revision,
-                        envelope.TimestampUtc,
+                        metadata.Revision,
+                        metadata.TimestampUtc,
                         IsValid: true));
                 }
                 catch (ProjectCorruptedException ex)
@@ -822,6 +847,22 @@ public sealed partial class ProjectRepository
         var snapshotFiles = Directory.GetFiles(historyDir, $"*{HistoryFileExtension}", SearchOption.TopDirectoryOnly);
         foreach (var filePath in snapshotFiles)
         {
+            HistoryEntryMetadata metadata;
+            try
+            {
+                metadata = ReadHistoryMetadataOnly(filePath);
+            }
+            catch (ProjectCorruptedException ex)
+            {
+                warnings.Add($"Skipped corrupted history snapshot '{Path.GetFileName(filePath)}': {ex.Message}");
+                continue;
+            }
+
+            if (!string.Equals(metadata.EntryId, entryId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             HistorySnapshotEnvelope envelope;
             try
             {
@@ -830,11 +871,6 @@ public sealed partial class ProjectRepository
             catch (ProjectCorruptedException ex)
             {
                 warnings.Add($"Skipped corrupted history snapshot '{Path.GetFileName(filePath)}': {ex.Message}");
-                continue;
-            }
-
-            if (!string.Equals(envelope.EntryId, entryId, StringComparison.OrdinalIgnoreCase))
-            {
                 continue;
             }
 
@@ -851,6 +887,290 @@ public sealed partial class ProjectRepository
         throw new FileNotFoundException(
             $"History entry '{entryId}' was not found for project '{expectedProjectId}'.");
     }
+
+    /// <summary>
+    /// 履歴スナップショット (.json.gz) から "project" オブジェクトをスキップし、
+    /// メタデータヘッダ (entryId, projectId, revision, timestampUtc, operationSource) のみを読み取る。
+    /// </summary>
+    public static HistoryEntryMetadata ReadHistoryMetadataOnly(string snapshotPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(snapshotPath);
+
+        var header = ReadHistoryMetadataHeader(snapshotPath);
+        return new HistoryEntryMetadata(
+            header.EntryId,
+            header.ProjectId,
+            header.Revision,
+            header.TimestampUtc,
+            header.OperationSource,
+            Path.GetFileName(snapshotPath));
+    }
+
+    private static HistoryMetadataHeader ReadHistoryMetadataHeader(string snapshotPath)
+    {
+        try
+        {
+            using var fs = new FileStream(snapshotPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var gzip = new GZipStream(fs, CompressionMode.Decompress);
+            using var buffer = new MemoryStream();
+            gzip.CopyTo(buffer);
+
+            if (!buffer.TryGetBuffer(out var segment))
+            {
+                segment = new ArraySegment<byte>(buffer.ToArray());
+            }
+
+            return ParseHistoryMetadata(segment.AsSpan(), snapshotPath);
+        }
+        catch (ProjectCorruptedException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is JsonException
+            or InvalidDataException
+            or NotSupportedException
+            or DecoderFallbackException
+            or FormatException
+            or InvalidOperationException)
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                $"History snapshot '{Path.GetFileName(snapshotPath)}' is corrupted: {ex.Message}",
+                ex);
+        }
+    }
+
+    private static HistoryMetadataHeader ParseHistoryMetadata(ReadOnlySpan<byte> utf8Json, string snapshotPath)
+    {
+        var reader = new Utf8JsonReader(utf8Json);
+        if (!reader.Read())
+        {
+            throw new ProjectCorruptedException(snapshotPath, "History snapshot payload is empty.");
+        }
+
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                "History snapshot root JSON value must be an object.");
+        }
+
+        string? entryId = null;
+        Guid? projectId = null;
+        long? revision = null;
+        DateTimeOffset? timestampUtc = null;
+        string? operationSource = null;
+        var sawEntryId = false;
+        var sawProjectId = false;
+        var sawRevision = false;
+        var sawTimestamp = false;
+        var sawOperationSource = false;
+        var sawProject = false;
+        var reachedEnd = false;
+
+        while (reader.Read())
+        {
+            if (reader.TokenType == JsonTokenType.EndObject)
+            {
+                reachedEnd = true;
+                break;
+            }
+
+            if (reader.TokenType != JsonTokenType.PropertyName)
+            {
+                throw new ProjectCorruptedException(
+                    snapshotPath,
+                    "History snapshot metadata contains an unexpected JSON token.");
+            }
+
+            var propertyName = reader.GetString();
+            if (string.Equals(propertyName, "entryId", StringComparison.OrdinalIgnoreCase))
+            {
+                sawEntryId = true;
+                entryId = ReadMetadataString(ref reader, snapshotPath, "entryId");
+            }
+            else if (string.Equals(propertyName, "projectId", StringComparison.OrdinalIgnoreCase))
+            {
+                sawProjectId = true;
+                projectId = ReadMetadataGuid(ref reader, snapshotPath, "projectId");
+            }
+            else if (string.Equals(propertyName, "revision", StringComparison.OrdinalIgnoreCase))
+            {
+                sawRevision = true;
+                revision = ReadMetadataInt64(ref reader, snapshotPath, "revision");
+            }
+            else if (string.Equals(propertyName, "timestampUtc", StringComparison.OrdinalIgnoreCase))
+            {
+                sawTimestamp = true;
+                timestampUtc = ReadMetadataTimestamp(ref reader, snapshotPath, "timestampUtc");
+            }
+            else if (string.Equals(propertyName, "operationSource", StringComparison.OrdinalIgnoreCase))
+            {
+                sawOperationSource = true;
+                operationSource = ReadMetadataString(ref reader, snapshotPath, "operationSource");
+            }
+            else if (string.Equals(propertyName, "project", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!reader.Read())
+                {
+                    throw new ProjectCorruptedException(
+                        snapshotPath,
+                        "History snapshot JSON is incomplete.");
+                }
+
+                if (reader.TokenType != JsonTokenType.StartObject)
+                {
+                    throw new ProjectCorruptedException(
+                        snapshotPath,
+                        "History snapshot property 'project' must be a JSON object.");
+                }
+
+                // 巨大な project オブジェクトはデシリアライズせずトークン単位でスキップする
+                reader.Skip();
+                sawProject = true;
+            }
+            else
+            {
+                if (!reader.Read())
+                {
+                    throw new ProjectCorruptedException(
+                        snapshotPath,
+                        "History snapshot JSON is incomplete.");
+                }
+
+                reader.Skip();
+            }
+        }
+
+        if (!reachedEnd)
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                "History snapshot JSON ended before the root object was closed.");
+        }
+
+        if (!sawProject)
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                "History snapshot is missing required 'project' property.");
+        }
+
+        if (!sawEntryId || entryId is null)
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                "History snapshot metadata is missing required 'entryId' property.");
+        }
+
+        if (!sawProjectId || projectId is null)
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                "History snapshot metadata is missing required 'projectId' property.");
+        }
+
+        if (!sawRevision || revision is null)
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                "History snapshot metadata is missing required 'revision' property.");
+        }
+
+        if (!sawTimestamp || timestampUtc is null)
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                "History snapshot metadata is missing required 'timestampUtc' property.");
+        }
+
+        if (!sawOperationSource || operationSource is null)
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                "History snapshot metadata is missing required 'operationSource' property.");
+        }
+
+        return new HistoryMetadataHeader(
+            entryId,
+            projectId.Value,
+            revision.Value,
+            timestampUtc.Value,
+            operationSource);
+    }
+
+    private static string ReadMetadataString(
+        ref Utf8JsonReader reader,
+        string snapshotPath,
+        string propertyName)
+    {
+        if (!reader.Read() || reader.TokenType != JsonTokenType.String)
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                $"History snapshot metadata property '{propertyName}' must be a string.");
+        }
+
+        return reader.GetString()
+            ?? throw new ProjectCorruptedException(
+                snapshotPath,
+                $"History snapshot metadata property '{propertyName}' must not be null.");
+    }
+
+    private static Guid ReadMetadataGuid(
+        ref Utf8JsonReader reader,
+        string snapshotPath,
+        string propertyName)
+    {
+        var text = ReadMetadataString(ref reader, snapshotPath, propertyName);
+        if (!Guid.TryParse(text, out var value))
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                $"History snapshot metadata property '{propertyName}' is not a valid GUID.");
+        }
+
+        return value;
+    }
+
+    private static long ReadMetadataInt64(
+        ref Utf8JsonReader reader,
+        string snapshotPath,
+        string propertyName)
+    {
+        if (!reader.Read() || reader.TokenType != JsonTokenType.Number || !reader.TryGetInt64(out var value))
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                $"History snapshot metadata property '{propertyName}' must be a 64-bit integer.");
+        }
+
+        return value;
+    }
+
+    private static DateTimeOffset ReadMetadataTimestamp(
+        ref Utf8JsonReader reader,
+        string snapshotPath,
+        string propertyName)
+    {
+        if (!reader.Read()
+            || reader.TokenType != JsonTokenType.String
+            || !reader.TryGetDateTimeOffset(out var value))
+        {
+            throw new ProjectCorruptedException(
+                snapshotPath,
+                $"History snapshot metadata property '{propertyName}' must be an ISO 8601 timestamp.");
+        }
+
+        return value;
+    }
+
+    private sealed record HistoryMetadataHeader(
+        string EntryId,
+        Guid ProjectId,
+        long Revision,
+        DateTimeOffset TimestampUtc,
+        string OperationSource);
 
     private static HistorySnapshotEnvelope ReadHistorySnapshot(string snapshotPath)
     {

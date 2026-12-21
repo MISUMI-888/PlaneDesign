@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Text;
 
 namespace PlaneDesign.Core.Storage;
 
@@ -14,28 +15,37 @@ public sealed class ProjectLock : IDisposable
     private const int InitialRetryDelayMs = 15;
     private const int MaxRetryDelayMs = 60;
 
-    private static readonly ConcurrentDictionary<string, SemaphoreSlim> InProcessLocks = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, InProcessLockEntry> InProcessLocks = new(StringComparer.Ordinal);
+    private static readonly object InProcessLocksGate = new();
 
-    private readonly SemaphoreSlim _semaphore;
+    private readonly string _lockKey;
+    private readonly InProcessLockEntry _entry;
     private readonly FileStream _lockFileStream;
     private int _disposed;
+
+    public static TimeSpan DefaultStaleLockTimeout { get; } = TimeSpan.FromMinutes(5);
 
     public string LockName { get; }
     public bool WasAbandonedRecovered { get; }
 
     private ProjectLock(
-        SemaphoreSlim semaphore,
+        string lockKey,
+        InProcessLockEntry entry,
         FileStream lockFileStream,
         string lockName,
         bool wasAbandonedRecovered)
     {
-        _semaphore = semaphore;
+        _lockKey = lockKey;
+        _entry = entry;
         _lockFileStream = lockFileStream;
         LockName = lockName;
         WasAbandonedRecovered = wasAbandonedRecovered;
     }
 
-    public static ProjectLock Acquire(string projectPath, TimeSpan? timeout = null)
+    public static ProjectLock Acquire(
+        string projectPath,
+        TimeSpan? timeout = null,
+        TimeSpan? staleLockTimeout = null)
     {
         var effectiveTimeout = timeout ?? TimeSpan.FromSeconds(10);
         if (effectiveTimeout < TimeSpan.Zero && effectiveTimeout != Timeout.InfiniteTimeSpan)
@@ -46,31 +56,57 @@ public sealed class ProjectLock : IDisposable
                 "Lock timeout must be non-negative or Timeout.InfiniteTimeSpan.");
         }
 
+        var effectiveStaleTimeout = staleLockTimeout ?? DefaultStaleLockTimeout;
+        if (effectiveStaleTimeout < TimeSpan.Zero && effectiveStaleTimeout != Timeout.InfiniteTimeSpan)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(staleLockTimeout),
+                staleLockTimeout,
+                "Stale lock timeout must be non-negative or Timeout.InfiniteTimeSpan.");
+        }
+
         var normalizedPath = PathNormalizer.NormalizeToHostPath(projectPath);
         var key = PathNormalizer.ComputeLockKey(normalizedPath);
         var lockName = $"PlaneDesign_{key}";
         var lockFilePath = ResolveLockFilePath(normalizedPath, key);
 
-        var semaphore = InProcessLocks.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
+        var entry = AcquireInProcessEntry(key);
         var stopwatch = Stopwatch.StartNew();
-
-        var semaphoreAcquired = semaphore.Wait(effectiveTimeout);
-        if (!semaphoreAcquired)
-        {
-            throw new TimeoutException(
-                $"Timed out after {effectiveTimeout.TotalSeconds:F1}s waiting for in-process project lock '{lockName}' on '{projectPath}'.");
-        }
-
-        FileStream? lockStream = null;
+        var semaphoreAcquired = false;
         try
         {
-            lockStream = AcquireFileLockWithRetry(lockFilePath, lockName, projectPath, effectiveTimeout, stopwatch);
-            return new ProjectLock(semaphore, lockStream, lockName, wasAbandonedRecovered: false);
+            semaphoreAcquired = entry.Semaphore.Wait(effectiveTimeout);
+            if (!semaphoreAcquired)
+            {
+                throw new TimeoutException(
+                    $"Timed out after {effectiveTimeout.TotalSeconds:F1}s waiting for in-process project lock '{lockName}' on '{projectPath}'.");
+            }
+
+            var acquisition = AcquireFileLockWithRetry(
+                lockFilePath,
+                lockName,
+                projectPath,
+                effectiveTimeout,
+                stopwatch,
+                effectiveStaleTimeout);
+
+            var projectLock = new ProjectLock(
+                key,
+                entry,
+                acquisition.Stream,
+                lockName,
+                acquisition.WasAbandonedRecovered);
+            semaphoreAcquired = false;
+            return projectLock;
         }
         catch
         {
-            lockStream?.Dispose();
-            semaphore.Release();
+            if (semaphoreAcquired)
+            {
+                entry.Semaphore.Release();
+            }
+
+            ReleaseInProcessEntry(key, entry);
             throw;
         }
     }
@@ -88,8 +124,46 @@ public sealed class ProjectLock : IDisposable
         }
         finally
         {
-            _semaphore.Release();
+            try
+            {
+                _entry.Semaphore.Release();
+            }
+            finally
+            {
+                ReleaseInProcessEntry(_lockKey, _entry);
+            }
         }
+    }
+
+    private static InProcessLockEntry AcquireInProcessEntry(string key)
+    {
+        lock (InProcessLocksGate)
+        {
+            if (!InProcessLocks.TryGetValue(key, out var existing))
+            {
+                existing = new InProcessLockEntry();
+                InProcessLocks[key] = existing;
+            }
+
+            existing.RefCount++;
+            return existing;
+        }
+    }
+
+    private static void ReleaseInProcessEntry(string key, InProcessLockEntry entry)
+    {
+        SemaphoreSlim? semaphoreToDispose = null;
+        lock (InProcessLocksGate)
+        {
+            entry.RefCount--;
+            if (entry.RefCount <= 0)
+            {
+                InProcessLocks.TryRemove(key, out _);
+                semaphoreToDispose = entry.Semaphore;
+            }
+        }
+
+        semaphoreToDispose?.Dispose();
     }
 
     private static string ResolveLockFilePath(string normalizedProjectPath, string lockKey)
@@ -103,12 +177,13 @@ public sealed class ProjectLock : IDisposable
         return Path.Combine(lockDir, $"{lockKey}.lock");
     }
 
-    private static FileStream AcquireFileLockWithRetry(
+    private static LockFileAcquisition AcquireFileLockWithRetry(
         string lockFilePath,
         string lockName,
         string originalProjectPath,
         TimeSpan totalTimeout,
-        Stopwatch stopwatch)
+        Stopwatch stopwatch,
+        TimeSpan staleLockTimeout)
     {
         var delayMs = InitialRetryDelayMs;
 
@@ -116,20 +191,15 @@ public sealed class ProjectLock : IDisposable
         {
             try
             {
-                return new FileStream(
-                    lockFilePath,
-                    FileMode.OpenOrCreate,
-                    FileAccess.ReadWrite,
-                    FileShare.None,
-                    bufferSize: 1,
-                    FileOptions.None);
+                return AcquireFileLockOnce(lockFilePath, staleLockTimeout);
             }
-            catch (IOException)
+            catch (IOException ex) when (IsLockContentionIOException(ex))
             {
                 if (totalTimeout != Timeout.InfiniteTimeSpan && stopwatch.Elapsed >= totalTimeout)
                 {
                     throw new TimeoutException(
-                        $"Timed out after {totalTimeout.TotalSeconds:F1}s waiting for project lock '{lockName}' on '{originalProjectPath}'.");
+                        $"Timed out after {totalTimeout.TotalSeconds:F1}s waiting for project lock '{lockName}' on '{originalProjectPath}'.",
+                        ex);
                 }
 
                 if (totalTimeout != Timeout.InfiniteTimeSpan)
@@ -138,7 +208,8 @@ public sealed class ProjectLock : IDisposable
                     if (remainingMs <= 0)
                     {
                         throw new TimeoutException(
-                            $"Timed out after {totalTimeout.TotalSeconds:F1}s waiting for project lock '{lockName}' on '{originalProjectPath}'.");
+                            $"Timed out after {totalTimeout.TotalSeconds:F1}s waiting for project lock '{lockName}' on '{originalProjectPath}'.",
+                            ex);
                     }
 
                     Thread.Sleep(Math.Min(delayMs, remainingMs));
@@ -152,4 +223,71 @@ public sealed class ProjectLock : IDisposable
             }
         }
     }
+
+    private static LockFileAcquisition AcquireFileLockOnce(string lockFilePath, TimeSpan staleLockTimeout)
+    {
+        var existedBeforeOpen = File.Exists(lockFilePath);
+        var stream = new FileStream(
+            lockFilePath,
+            FileMode.OpenOrCreate,
+            FileAccess.ReadWrite,
+            FileShare.None,
+            bufferSize: 1,
+            FileOptions.None);
+
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            var wasAbandonedRecovered = false;
+            if (existedBeforeOpen && staleLockTimeout != Timeout.InfiniteTimeSpan)
+            {
+                var lastWriteUtc = File.GetLastWriteTimeUtc(lockFilePath);
+                if (lastWriteUtc != DateTime.MinValue && now.UtcDateTime - lastWriteUtc > staleLockTimeout)
+                {
+                    wasAbandonedRecovered = true;
+                }
+            }
+
+            WriteLockLeaseStamp(stream, now);
+            return new LockFileAcquisition(stream, wasAbandonedRecovered);
+        }
+        catch
+        {
+            stream.Dispose();
+            throw;
+        }
+    }
+
+    private static void WriteLockLeaseStamp(FileStream stream, DateTimeOffset timestampUtc)
+    {
+        var stamp = Encoding.UTF8.GetBytes(
+            $"acquiredUtc={timestampUtc.UtcDateTime:O};pid={Environment.ProcessId}\n");
+        stream.SetLength(0);
+        stream.Position = 0;
+        stream.Write(stamp, 0, stamp.Length);
+        stream.Flush(flushToDisk: true);
+    }
+
+    private static bool IsLockContentionIOException(IOException ex)
+    {
+        var hresult = ex.HResult;
+        return hresult == 32
+            || hresult == 33
+            || hresult == 11
+            || hresult == 35
+            || hresult == 16
+            || hresult == unchecked((int)0x80070020)
+            || hresult == unchecked((int)0x80070021)
+            || hresult == unchecked((int)0x8007000B)
+            || hresult == unchecked((int)0x80070023)
+            || hresult == unchecked((int)0x80070010);
+    }
+
+    private sealed class InProcessLockEntry
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+        public int RefCount { get; set; }
+    }
+
+    private sealed record LockFileAcquisition(FileStream Stream, bool WasAbandonedRecovered);
 }

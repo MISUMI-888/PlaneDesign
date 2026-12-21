@@ -85,7 +85,7 @@ public static class Flow5Exporter
 
         var built = BuildDesignCore(project, opts);
 
-        // Pre-format all .dat payloads before touching the filesystem
+        // Pre-format all payloads before touching the filesystem
         var airfoilsDir = Path.Combine(outputDirectory, "airfoils");
         var pendingDatFiles = new List<(string Path, string Content)>(built.Airfoils.Count);
         foreach (var entry in built.Airfoils)
@@ -96,16 +96,14 @@ public static class Flow5Exporter
             pendingDatFiles.Add((datPath, datContent));
         }
 
-        Directory.CreateDirectory(outputDirectory);
-        Directory.CreateDirectory(airfoilsDir);
-
-        foreach (var (path, content) in pendingDatFiles)
-        {
-            AtomicFileWriter.WriteTextAtomically(path, content, Utf8NoBom);
-        }
-
         var designYamlPath = Path.GetFullPath(Path.Combine(outputDirectory, "design.yaml"));
-        AtomicFileWriter.WriteTextAtomically(designYamlPath, built.Yaml, Utf8NoBom);
+        var pendingFiles = new List<(string FullPath, string Content)>(pendingDatFiles.Count + 1);
+        pendingFiles.AddRange(pendingDatFiles);
+        pendingFiles.Add((designYamlPath, built.Yaml));
+
+        // Write every file into a staging directory first, then commit the whole
+        // package with rollback on failure so old/new files are never mixed.
+        WritePendingFilesAtomically(outputDirectory, pendingFiles);
 
         return new Flow5ExportResult(
             designYamlPath,
@@ -117,6 +115,7 @@ public static class Flow5Exporter
     {
         var warnings = new List<string>();
         var airfoilsById = project.Airfoils.ToDictionary(static a => a.Id);
+        var plateFoilCache = new Dictionary<int, AirfoilData>();
 
         var referencedFoils = new List<AirfoilData>();
         var referencedFoilIds = new HashSet<Guid>();
@@ -151,8 +150,8 @@ public static class Flow5Exporter
             primaryMainWing,
             "main",
             count: 1,
-            project.Airfoils,
             airfoilsById,
+            plateFoilCache,
             RegisterFoil,
             warnings,
             isMainWingSurface: true);
@@ -200,7 +199,7 @@ public static class Flow5Exporter
         {
             tailType = "v-tail";
             assignedIds.Add(mappedHTail.Id);
-            elevatorSurface = ConvertSurface(mappedHTail, "elevator", count: 1, project.Airfoils, airfoilsById, RegisterFoil, warnings);
+            elevatorSurface = ConvertSurface(mappedHTail, "elevator", count: 1, airfoilsById, plateFoilCache, RegisterFoil, warnings);
         }
         else if (mappedHTail is not null || mappedVTail is not null)
         {
@@ -213,7 +212,7 @@ public static class Flow5Exporter
             {
                 tailType = "v-tail";
                 assignedIds.Add(chosenHTail.Id);
-                elevatorSurface = ConvertSurface(chosenHTail, "elevator", count: 1, project.Airfoils, airfoilsById, RegisterFoil, warnings);
+                elevatorSurface = ConvertSurface(chosenHTail, "elevator", count: 1, airfoilsById, plateFoilCache, RegisterFoil, warnings);
             }
             else if (chosenHTail is not null
                 && chosenVTail is null
@@ -221,7 +220,7 @@ public static class Flow5Exporter
             {
                 tailType = "canard";
                 assignedIds.Add(chosenHTail.Id);
-                elevatorSurface = ConvertSurface(chosenHTail, "elevator", count: 1, project.Airfoils, airfoilsById, RegisterFoil, warnings);
+                elevatorSurface = ConvertSurface(chosenHTail, "elevator", count: 1, airfoilsById, plateFoilCache, RegisterFoil, warnings);
             }
             else
             {
@@ -229,7 +228,7 @@ public static class Flow5Exporter
                 if (chosenHTail is not null)
                 {
                     assignedIds.Add(chosenHTail.Id);
-                    elevatorSurface = ConvertSurface(chosenHTail, "elevator", count: 1, project.Airfoils, airfoilsById, RegisterFoil, warnings);
+                    elevatorSurface = ConvertSurface(chosenHTail, "elevator", count: 1, airfoilsById, plateFoilCache, RegisterFoil, warnings);
                 }
 
                 if (chosenVTail is not null)
@@ -240,8 +239,8 @@ public static class Flow5Exporter
                         chosenVTail,
                         "fin",
                         count: isTwinSinglePart ? 2 : 1,
-                        project.Airfoils,
                         airfoilsById,
+                        plateFoilCache,
                         RegisterFoil,
                         warnings,
                         forceSymmetric: false);
@@ -252,7 +251,7 @@ public static class Flow5Exporter
         {
             tailType = "v-tail";
             assignedIds.Add(vTailsAngled[0].Id);
-            elevatorSurface = ConvertSurface(vTailsAngled[0], "elevator", count: 1, project.Airfoils, airfoilsById, RegisterFoil, warnings);
+            elevatorSurface = ConvertSurface(vTailsAngled[0], "elevator", count: 1, airfoilsById, plateFoilCache, RegisterFoil, warnings);
         }
         else if (hTails.Count > 0 || vTails.Count > 0)
         {
@@ -260,7 +259,7 @@ public static class Flow5Exporter
             if (hTails.Count > 0)
             {
                 assignedIds.Add(hTails[0].Id);
-                elevatorSurface = ConvertSurface(hTails[0], "elevator", count: 1, project.Airfoils, airfoilsById, RegisterFoil, warnings);
+                elevatorSurface = ConvertSurface(hTails[0], "elevator", count: 1, airfoilsById, plateFoilCache, RegisterFoil, warnings);
             }
 
             if (vTails.Count > 0)
@@ -272,8 +271,8 @@ public static class Flow5Exporter
                     firstFin,
                     "fin",
                     count: isTwinSinglePart ? 2 : 1,
-                    project.Airfoils,
                     airfoilsById,
+                    plateFoilCache,
                     RegisterFoil,
                     warnings,
                     forceSymmetric: false);
@@ -283,7 +282,7 @@ public static class Flow5Exporter
         {
             tailType = "canard";
             assignedIds.Add(canards[0].Id);
-            elevatorSurface = ConvertSurface(canards[0], "elevator", count: 1, project.Airfoils, airfoilsById, RegisterFoil, warnings);
+            elevatorSurface = ConvertSurface(canards[0], "elevator", count: 1, airfoilsById, plateFoilCache, RegisterFoil, warnings);
         }
         else
         {
@@ -301,11 +300,11 @@ public static class Flow5Exporter
             {
                 warnings.Add(
                     $"flow5ctl では extra_surfaces (role: other) が水平翼扱いになるため、2 枚目の独立 VTail '{wing.Name}' は垂直尾翼として向きが立ちません。双垂直尾翼は単一 VTail パーツで Symmetry=true, Origin.Y!=0 として定義してください。");
-                extraSurfaces.Add(ConvertSurface(wing, "other", count: 1, project.Airfoils, airfoilsById, RegisterFoil, warnings, forceSymmetric: false));
+                extraSurfaces.Add(ConvertSurface(wing, "other", count: 1, airfoilsById, plateFoilCache, RegisterFoil, warnings, forceSymmetric: false));
             }
             else
             {
-                extraSurfaces.Add(ConvertSurface(wing, "other", count: 1, project.Airfoils, airfoilsById, RegisterFoil, warnings));
+                extraSurfaces.Add(ConvertSurface(wing, "other", count: 1, airfoilsById, plateFoilCache, RegisterFoil, warnings));
             }
         }
 
@@ -453,8 +452,8 @@ public static class Flow5Exporter
         WingPart wing,
         string role,
         int count,
-        IReadOnlyList<AirfoilData> projectAirfoils,
         IReadOnlyDictionary<Guid, AirfoilData> airfoilsById,
+        IDictionary<int, AirfoilData> plateFoilCache,
         Action<AirfoilData> registerFoil,
         List<string> warnings,
         bool? forceSymmetric = null,
@@ -465,11 +464,8 @@ public static class Flow5Exporter
             throw new InvalidOperationException($"Wing '{wing.Name}' has no sections.");
         }
 
-        var fallbackFoil = wing.Sections
-            .Where(static s => s.AirfoilId.HasValue)
-            .Select(s => airfoilsById.TryGetValue(s.AirfoilId!.Value, out var foil) ? foil : null)
-            .FirstOrDefault(static f => f is not null)
-            ?? projectAirfoils.FirstOrDefault();
+        var isSymmetric = forceSymmetric ?? wing.Symmetry;
+        var warnedPlatePercents = new HashSet<int>();
 
         AirfoilData ResolveFoil(WingSection sec)
         {
@@ -485,16 +481,23 @@ public static class Flow5Exporter
                     $"Wing '{wing.Name}' references missing embedded airfoil Id '{sec.AirfoilId.Value}'.");
             }
 
-            if (fallbackFoil is null)
+            var percent = ComputePlateThicknessPercent(wing, sec);
+            if (warnedPlatePercents.Add(percent))
             {
-                throw new InvalidOperationException(
-                    $"Wing '{wing.Name}' has section without AirfoilId and the project contains no embedded airfoils.");
+                var ratioText = (percent / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
+                var chordMm = Math.Max(sec.ChordMm, 1.0);
+                warnings.Add(
+                    $"Wing '{wing.Name}' section at y={sec.SpanPositionMm:F1} mm has no AirfoilId; synthesized symmetric thin airfoil '{FormatPlateFoilName(percent)}' (t/c={ratioText}) from plate thickness {wing.EffectivePlateThicknessMm:F2} mm and chord {chordMm:F1} mm for flow5ctl.");
             }
 
-            registerFoil(fallbackFoil);
-            warnings.Add(
-                $"Wing '{wing.Name}' section at y={sec.SpanPositionMm:F1} mm has no AirfoilId; falling back to '{fallbackFoil.Name}'.");
-            return fallbackFoil;
+            if (!plateFoilCache.TryGetValue(percent, out var plateFoil))
+            {
+                plateFoil = CreateSymmetricPlateAirfoil(percent);
+                plateFoilCache[percent] = plateFoil;
+            }
+
+            registerFoil(plateFoil);
+            return plateFoil;
         }
 
         var first = wing.Sections[0];
@@ -502,11 +505,27 @@ public static class Flow5Exporter
         var originMm = wing.Origin;
         var intermediate = new List<(double ProjSpanMm, double ChordMm, double XOffsetMm, double DihedralDeg, double TwistDeg, Guid FoilId, int Chordwise, int Spanwise)>(wing.Sections.Count + 1);
 
+        var isMainWing = isMainWingSurface || wing.Kind == PartKind.MainWing;
+        var isVertical = wing.Kind == PartKind.VTail;
+        var lateralOffsetMm = isVertical ? 0.0 : Math.Abs(wing.Origin.Y);
+        var rootSpanMm = lateralOffsetMm + first.SpanPositionMm;
         var spanShiftMm = 0.0;
-        if (first.SpanPositionMm > 1e-9)
+
+        if (isVertical)
         {
-            if (isMainWingSurface || wing.Kind == PartKind.MainWing)
+            if (first.SpanPositionMm > 1e-9)
             {
+                spanShiftMm = first.SpanPositionMm;
+                originMm = originMm with { Z = originMm.Z + spanShiftMm };
+            }
+        }
+        else if (isMainWing)
+        {
+            if (rootSpanMm > 1e-9)
+            {
+                // AerodynamicsCalculator の extendRootToCenterline と同じく、
+                // 主翼は中心線 y=0 まで翼根弦を複製して延長する。
+                // Origin.Y > 0 の場合も position.y = 0 とし、セクション側へオフセットを繰り込む。
                 var firstFoil = ResolveFoil(first);
                 var rootChordM = EnsurePositiveChordM(first.ChordMm * MmToMeter, wing.Name, first.SpanPositionMm, warnings);
                 var rootTwist = (first.IncidenceDeg - rootIncidenceDeg) - first.WashoutDeg;
@@ -519,20 +538,25 @@ public static class Flow5Exporter
                     FoilId: firstFoil.Id,
                     Chordwise: ClampChordwise(first.ChordPanels, wing.Name, 0.0, warnings),
                     Spanwise: Math.Max(1, first.SpanPanels / 4)));
+                originMm = originMm with { Y = 0.0 };
+                spanShiftMm = -lateralOffsetMm;
             }
-            else
+        }
+        else if (isSymmetric)
+        {
+            // 対称な非主翼 (HTail / Canard 等) はオフセットを維持し、
+            // AerodynamicsCalculator と同じ全幅 (2 * tip) と露出面積 (中心ギャップなし) を保つ。
+            if (rootSpanMm > 1e-9)
             {
-                spanShiftMm = first.SpanPositionMm;
-                if (wing.Kind == PartKind.VTail)
-                {
-                    originMm = originMm with { Z = originMm.Z + spanShiftMm };
-                }
-                else
-                {
-                    warnings.Add(
-                        $"Non-main wing '{wing.Name}' starts at span={first.SpanPositionMm:F1} mm; shifted root to y=0.0 for flow5ctl.");
-                }
+                warnings.Add(
+                    $"Symmetric non-main wing '{wing.Name}' keeps span offset (root y={rootSpanMm:F1} mm) without auto-extending into the fuselage for flow5ctl.");
             }
+        }
+        else if (first.SpanPositionMm > 1e-9)
+        {
+            spanShiftMm = first.SpanPositionMm;
+            warnings.Add(
+                $"Non-main wing '{wing.Name}' starts at span={first.SpanPositionMm:F1} mm; shifted root to y=0.0 for flow5ctl.");
         }
 
         foreach (var sec in wing.Sections)
@@ -567,7 +591,8 @@ public static class Flow5Exporter
 
         // H2: VTail 以外は投影スパン増分 dSpan を dSpan / cos(dihedral) で累積変換し展開スパン y を出力
         var sections = new List<YamlSection>(intermediate.Count);
-        var cumulativeDevelopedMm = 0.0;
+        // オフセット維持した対称翼では先頭セクションの絶対スパン位置から展開スパンを開始する
+        var cumulativeDevelopedMm = intermediate[0].ProjSpanMm;
 
         for (var i = 0; i < intermediate.Count; i++)
         {
@@ -656,6 +681,157 @@ public static class Flow5Exporter
                 $"Wing '{wingName}' section at y={spanMm:F1} mm chordwise panels ({panels}) clamped to {clamped} for flow5ctl [2..40].");
         }
         return clamped;
+    }
+
+    private static int ComputePlateThicknessPercent(WingPart wing, WingSection section)
+    {
+        var chordMm = Math.Max(section.ChordMm, 1.0);
+        var ratio = Math.Clamp(wing.EffectivePlateThicknessMm / chordMm, 0.005, 0.12);
+        return Math.Clamp((int)Math.Round(ratio * 100.0, MidpointRounding.AwayFromZero), 1, 12);
+    }
+
+    private static string FormatPlateFoilName(int percent) =>
+        $"PLATE{percent.ToString("00", CultureInfo.InvariantCulture)}";
+
+    private static AirfoilData CreateSymmetricPlateAirfoil(int percent)
+    {
+        var code = $"00{percent.ToString("00", CultureInfo.InvariantCulture)}";
+        var foil = Naca4Generator.Generate(code);
+        return foil with { Name = FormatPlateFoilName(percent) };
+    }
+
+    private sealed record CommittedFile(string TargetPath, string? BackupPath);
+
+    private static void WritePendingFilesAtomically(
+        string outputDirectory,
+        IReadOnlyList<(string FullPath, string Content)> pendingFiles)
+    {
+        if (pendingFiles.Count == 0)
+        {
+            return;
+        }
+
+        var outputRoot = Path.GetFullPath(outputDirectory);
+        Directory.CreateDirectory(outputRoot);
+        var stagingRoot = Path.Combine(outputRoot, $".export_stage_{Guid.NewGuid():N}");
+        var backupRoot = Path.Combine(stagingRoot, "backup");
+        Directory.CreateDirectory(stagingRoot);
+
+        var journal = new List<CommittedFile>(pendingFiles.Count);
+        try
+        {
+            // 1. 全ファイルをステージング領域へ生成・書き込みする
+            foreach (var pending in pendingFiles)
+            {
+                var relativePath = GetRelativeExportPath(outputRoot, pending.FullPath);
+                var stagedPath = Path.Combine(stagingRoot, relativePath);
+                var stagedDirectory = Path.GetDirectoryName(stagedPath);
+                if (!string.IsNullOrEmpty(stagedDirectory))
+                {
+                    Directory.CreateDirectory(stagedDirectory);
+                }
+
+                AtomicFileWriter.WriteTextAtomically(stagedPath, pending.Content, Utf8NoBom);
+            }
+
+            // 2. 既存ファイルを退避してからステージング済みファイルを一括反映する
+            foreach (var pending in pendingFiles)
+            {
+                var relativePath = GetRelativeExportPath(outputRoot, pending.FullPath);
+                var stagedPath = Path.Combine(stagingRoot, relativePath);
+                var targetPath = Path.GetFullPath(pending.FullPath);
+                var targetDirectory = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(targetDirectory))
+                {
+                    Directory.CreateDirectory(targetDirectory);
+                }
+
+                string? backupPath = null;
+                if (File.Exists(targetPath))
+                {
+                    backupPath = Path.Combine(backupRoot, relativePath);
+                    var backupDirectory = Path.GetDirectoryName(backupPath);
+                    if (!string.IsNullOrEmpty(backupDirectory))
+                    {
+                        Directory.CreateDirectory(backupDirectory);
+                    }
+
+                    File.Move(targetPath, backupPath, overwrite: true);
+                }
+
+                journal.Add(new CommittedFile(targetPath, backupPath));
+                File.Move(stagedPath, targetPath, overwrite: false);
+            }
+        }
+        catch
+        {
+            RollbackCommittedFiles(journal);
+            throw;
+        }
+        finally
+        {
+            TryDeleteDirectory(stagingRoot);
+        }
+    }
+
+    private static string GetRelativeExportPath(string outputRoot, string fullPath)
+    {
+        var relativePath = Path.GetRelativePath(outputRoot, Path.GetFullPath(fullPath));
+        if (Path.IsPathRooted(relativePath)
+            || relativePath == ".."
+            || relativePath.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+            || relativePath.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Export file path '{fullPath}' must be inside the output directory '{outputRoot}'.");
+        }
+
+        return relativePath;
+    }
+
+    private static void RollbackCommittedFiles(IReadOnlyList<CommittedFile> journal)
+    {
+        for (var i = journal.Count - 1; i >= 0; i--)
+        {
+            var entry = journal[i];
+            try
+            {
+                if (File.Exists(entry.TargetPath))
+                {
+                    File.Delete(entry.TargetPath);
+                }
+
+                if (entry.BackupPath is not null && File.Exists(entry.BackupPath))
+                {
+                    var targetDirectory = Path.GetDirectoryName(entry.TargetPath);
+                    if (!string.IsNullOrEmpty(targetDirectory))
+                    {
+                        Directory.CreateDirectory(targetDirectory);
+                    }
+
+                    File.Move(entry.BackupPath, entry.TargetPath, overwrite: true);
+                }
+            }
+            catch
+            {
+                // ロールバック中の二次失敗は元の例外を優先する
+            }
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch
+        {
+            // ステージング領域の掃除失敗は本処理を妨げない
+        }
     }
 
     private static string RenderDesignYaml(

@@ -70,6 +70,8 @@ public static class Xflr5Exporter
 
     private sealed record PendingFile(string FullPath, string Content);
 
+    private sealed record CommittedFile(string TargetPath, string? BackupPath);
+
     public static Xflr5ExportResult ExportPackage(
         PlaneProject project,
         string outputDirectory,
@@ -84,13 +86,14 @@ public static class Xflr5Exporter
         var warnings = new List<string>();
         var selectedParts = FilterSelectedParts(project.Parts, opts.SelectedPartIds, warnings);
         var airfoilsById = project.Airfoils.ToDictionary(static a => a.Id);
+        var plateFoilCache = new Dictionary<int, AirfoilData>();
 
         SelectXflr5Parts(
             selectedParts,
             project.AeroEdgeMapping,
             opts.IncludeBody,
-            project.Airfoils,
             airfoilsById,
+            plateFoilCache,
             warnings,
             out var primaryFuselage,
             out var exportWings);
@@ -170,20 +173,15 @@ public static class Xflr5Exporter
             pendingPolarFiles.Add(new PendingFile(polarPath, polarXml));
         }
 
-        // All validation & serialization succeeded; now commit files to disk
-        Directory.CreateDirectory(outputDirectory);
+        // All validation & serialization succeeded; write every file into a staging
+        // directory first, then commit the whole package with rollback on failure.
+        var allPendingFiles = new List<PendingFile>(
+            pendingDatFiles.Count + 1 + pendingPolarFiles.Count);
+        allPendingFiles.AddRange(pendingDatFiles);
+        allPendingFiles.Add(new PendingFile(planeXmlPath, planeXml));
+        allPendingFiles.AddRange(pendingPolarFiles);
 
-        foreach (var dat in pendingDatFiles)
-        {
-            AtomicFileWriter.WriteTextAtomically(dat.FullPath, dat.Content, Utf8NoBom);
-        }
-
-        AtomicFileWriter.WriteTextAtomically(planeXmlPath, planeXml, Utf8NoBom);
-
-        foreach (var polar in pendingPolarFiles)
-        {
-            AtomicFileWriter.WriteTextAtomically(polar.FullPath, polar.Content, Utf8NoBom);
-        }
+        WritePendingFilesAtomically(outputDirectory, allPendingFiles);
 
         return new Xflr5ExportResult(
             planeXmlPath,
@@ -314,8 +312,8 @@ public static class Xflr5Exporter
         IReadOnlyList<PlanePart> parts,
         AeroEdgeMappingConfig? aeroEdgeMapping,
         bool includeBody,
-        IReadOnlyList<AirfoilData> projectAirfoils,
         IReadOnlyDictionary<Guid, AirfoilData> airfoilsById,
+        IDictionary<int, AirfoilData> plateFoilCache,
         List<string> warnings,
         out FuselagePart? primaryFuselage,
         out List<ExportWing> exportWings)
@@ -370,8 +368,8 @@ public static class Xflr5Exporter
                 isDoubleFin: false,
                 isSymFin: false,
                 isMainWingSurface: true,
-                projectAirfoils,
                 airfoilsById,
+                plateFoilCache,
                 warnings));
             assignedIds.Add(wing.Id);
         }
@@ -421,8 +419,8 @@ public static class Xflr5Exporter
                 isDoubleFin: false,
                 isSymFin: false,
                 isMainWingSurface: false,
-                projectAirfoils,
                 airfoilsById,
+                plateFoilCache,
                 warnings));
         }
 
@@ -452,8 +450,8 @@ public static class Xflr5Exporter
                 isDoubleFin: isDoubleFin,
                 isSymFin: false,
                 isMainWingSurface: false,
-                projectAirfoils,
                 airfoilsById,
+                plateFoilCache,
                 warnings));
         }
 
@@ -566,8 +564,8 @@ public static class Xflr5Exporter
         bool isDoubleFin,
         bool isSymFin,
         bool isMainWingSurface,
-        IReadOnlyList<AirfoilData> projectAirfoils,
         IReadOnlyDictionary<Guid, AirfoilData> airfoilsById,
+        IDictionary<int, AirfoilData> plateFoilCache,
         List<string> warnings)
     {
         if (wing.Sections.Count == 0)
@@ -575,11 +573,7 @@ public static class Xflr5Exporter
             throw new InvalidOperationException($"Wing '{wing.Name}' has no sections.");
         }
 
-        var fallbackFoil = wing.Sections
-            .Where(static s => s.AirfoilId.HasValue)
-            .Select(s => airfoilsById.TryGetValue(s.AirfoilId!.Value, out var foil) ? foil : null)
-            .FirstOrDefault(static f => f is not null)
-            ?? projectAirfoils.FirstOrDefault();
+        var warnedPlatePercents = new HashSet<int>();
 
         AirfoilData ResolveSectionFoil(WingSection sec)
         {
@@ -594,15 +588,22 @@ public static class Xflr5Exporter
                     $"Wing '{wing.Name}' references missing embedded airfoil Id '{sec.AirfoilId.Value}'.");
             }
 
-            if (fallbackFoil is null)
+            var percent = ComputePlateThicknessPercent(wing, sec);
+            if (warnedPlatePercents.Add(percent))
             {
-                throw new InvalidOperationException(
-                    $"Wing '{wing.Name}' has section without AirfoilId and the project contains no embedded airfoils.");
+                var ratioText = (percent / 100.0).ToString("0.00", CultureInfo.InvariantCulture);
+                var chordMm = Math.Max(sec.ChordMm, 1.0);
+                warnings.Add(
+                    $"Wing '{wing.Name}' section at y={sec.SpanPositionMm:F1} mm has no AirfoilId; synthesized symmetric thin airfoil '{FormatPlateFoilName(percent)}' (t/c={ratioText}) from plate thickness {wing.EffectivePlateThicknessMm:F2} mm and chord {chordMm:F1} mm.");
             }
 
-            warnings.Add(
-                $"Wing '{wing.Name}' section at y={sec.SpanPositionMm:F1} mm has no AirfoilId; falling back to '{fallbackFoil.Name}'.");
-            return fallbackFoil;
+            if (!plateFoilCache.TryGetValue(percent, out var plateFoil))
+            {
+                plateFoil = CreateSymmetricPlateAirfoil(percent);
+                plateFoilCache[percent] = plateFoil;
+            }
+
+            return plateFoil;
         }
 
         var first = wing.Sections[0];
@@ -612,12 +613,28 @@ public static class Xflr5Exporter
         // Build effective projected span sequence before converting projected dSpan -> developed span
         var intermediate = new List<(double ProjSpanMm, double ChordMm, double XOffsetMm, double DihedralDeg, double TwistDeg, int ChordPanels, int SpanPanels, AirfoilData Foil)>(wing.Sections.Count + 1);
 
+        var isMainWing = isMainWingSurface || wing.Kind == PartKind.MainWing;
+        var isVertical = wing.Kind == PartKind.VTail;
+        var lateralOffsetMm = isVertical ? 0.0 : Math.Abs(wing.Origin.Y);
+        var rootSpanMm = lateralOffsetMm + first.SpanPositionMm;
         var spanShiftMm = 0.0;
-        if (first.SpanPositionMm > 1e-9)
+
+        if (isVertical)
         {
-            if (isMainWingSurface || wing.Kind == PartKind.MainWing)
+            if (first.SpanPositionMm > 1e-9)
             {
-                // SPEC Ch. 7: 主翼の胴体幅オフセットは y_position = 0.000 へ自動延長する
+                // 垂直尾翼は SpanPositionMm を高さ (Z) へ読み替え、翼根を原点へ正規化
+                spanShiftMm = first.SpanPositionMm;
+                originMm = originMm with { Z = originMm.Z + spanShiftMm };
+            }
+        }
+        else if (isMainWing)
+        {
+            if (rootSpanMm > 1e-9)
+            {
+                // SPEC Ch. 7 / AerodynamicsCalculator の extendRootToCenterline と同じく、
+                // 主翼は中心線 y=0 まで翼根弦を複製して延長する。
+                // Origin.Y > 0 の場合も Position.Y = 0 とし、セクション側へオフセットを繰り込む。
                 var firstFoil = ResolveSectionFoil(first);
                 var rootTwist = (first.IncidenceDeg - rootIncidenceDeg) - first.WashoutDeg;
                 intermediate.Add((
@@ -629,21 +646,26 @@ public static class Xflr5Exporter
                     ChordPanels: first.ChordPanels,
                     SpanPanels: Math.Max(1, first.SpanPanels / 4),
                     Foil: firstFoil));
+                originMm = originMm with { Y = 0.0 };
+                spanShiftMm = -lateralOffsetMm;
             }
-            else
+        }
+        else if (symmetric)
+        {
+            // 対称な非主翼 (HTail / Canard 等) はオフセットを維持し、
+            // AerodynamicsCalculator と同じ全幅 (2 * tip) と露出面積 (中心ギャップなし) を保つ。
+            if (rootSpanMm > 1e-9)
             {
-                // 非主翼は勝手な胴体内延長を行わず、先頭を y=0 に正規化して必要なら Origin.Z を補正
-                spanShiftMm = first.SpanPositionMm;
-                if (wing.Kind == PartKind.VTail)
-                {
-                    originMm = originMm with { Z = originMm.Z + spanShiftMm };
-                }
-                else
-                {
-                    warnings.Add(
-                        $"Non-main wing '{wing.Name}' starts at span={first.SpanPositionMm:F1} mm; shifted root to y=0.0 without auto-extending into fuselage.");
-                }
+                warnings.Add(
+                    $"Symmetric non-main wing '{wing.Name}' keeps span offset (root y={rootSpanMm:F1} mm) without auto-extending into the fuselage.");
             }
+        }
+        else if (first.SpanPositionMm > 1e-9)
+        {
+            // 非対称の片翼はスパン・面積を変えずに翼根を y=0 へ正規化
+            spanShiftMm = first.SpanPositionMm;
+            warnings.Add(
+                $"Non-main wing '{wing.Name}' starts at span={first.SpanPositionMm:F1} mm; shifted root to y=0.0 without auto-extending into fuselage.");
         }
 
         foreach (var sec in wing.Sections)
@@ -683,7 +705,8 @@ public static class Xflr5Exporter
 
         // H2: VTail 以外はパネルごとの投影スパン増分 dSpan を dSpan / cos(dihedral) で展開スパンへ累積変換
         var resolved = new List<ResolvedSection>(intermediate.Count);
-        var cumulativeDevelopedMm = 0.0;
+        // オフセット維持した対称翼では先頭セクションの絶対スパン位置から展開スパンを開始する
+        var cumulativeDevelopedMm = intermediate[0].ProjSpanMm;
 
         for (var i = 0; i < intermediate.Count; i++)
         {
@@ -734,6 +757,155 @@ public static class Xflr5Exporter
             OriginMm: originMm,
             TiltAngleDeg: rootIncidenceDeg,
             Sections: resolved);
+    }
+
+    private static int ComputePlateThicknessPercent(WingPart wing, WingSection section)
+    {
+        var chordMm = Math.Max(section.ChordMm, 1.0);
+        var ratio = Math.Clamp(wing.EffectivePlateThicknessMm / chordMm, 0.005, 0.12);
+        return Math.Clamp((int)Math.Round(ratio * 100.0, MidpointRounding.AwayFromZero), 1, 12);
+    }
+
+    private static string FormatPlateFoilName(int percent) =>
+        $"PLATE{percent.ToString("00", CultureInfo.InvariantCulture)}";
+
+    private static AirfoilData CreateSymmetricPlateAirfoil(int percent)
+    {
+        var code = $"00{percent.ToString("00", CultureInfo.InvariantCulture)}";
+        var foil = Naca4Generator.Generate(code);
+        return foil with { Name = FormatPlateFoilName(percent) };
+    }
+
+    private static void WritePendingFilesAtomically(
+        string outputDirectory,
+        IReadOnlyList<PendingFile> pendingFiles)
+    {
+        if (pendingFiles.Count == 0)
+        {
+            return;
+        }
+
+        var outputRoot = Path.GetFullPath(outputDirectory);
+        Directory.CreateDirectory(outputRoot);
+        var stagingRoot = Path.Combine(outputRoot, $".export_stage_{Guid.NewGuid():N}");
+        var backupRoot = Path.Combine(stagingRoot, "backup");
+        Directory.CreateDirectory(stagingRoot);
+
+        var journal = new List<CommittedFile>(pendingFiles.Count);
+        try
+        {
+            // 1. 全ファイルをステージング領域へ生成・書き込みする
+            foreach (var pending in pendingFiles)
+            {
+                var relativePath = GetRelativeExportPath(outputRoot, pending.FullPath);
+                var stagedPath = Path.Combine(stagingRoot, relativePath);
+                var stagedDirectory = Path.GetDirectoryName(stagedPath);
+                if (!string.IsNullOrEmpty(stagedDirectory))
+                {
+                    Directory.CreateDirectory(stagedDirectory);
+                }
+
+                AtomicFileWriter.WriteTextAtomically(stagedPath, pending.Content, Utf8NoBom);
+            }
+
+            // 2. 既存ファイルを退避してからステージング済みファイルを一括反映する
+            foreach (var pending in pendingFiles)
+            {
+                var relativePath = GetRelativeExportPath(outputRoot, pending.FullPath);
+                var stagedPath = Path.Combine(stagingRoot, relativePath);
+                var targetPath = Path.GetFullPath(pending.FullPath);
+                var targetDirectory = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrEmpty(targetDirectory))
+                {
+                    Directory.CreateDirectory(targetDirectory);
+                }
+
+                string? backupPath = null;
+                if (File.Exists(targetPath))
+                {
+                    backupPath = Path.Combine(backupRoot, relativePath);
+                    var backupDirectory = Path.GetDirectoryName(backupPath);
+                    if (!string.IsNullOrEmpty(backupDirectory))
+                    {
+                        Directory.CreateDirectory(backupDirectory);
+                    }
+
+                    File.Move(targetPath, backupPath, overwrite: true);
+                }
+
+                journal.Add(new CommittedFile(targetPath, backupPath));
+                File.Move(stagedPath, targetPath, overwrite: false);
+            }
+        }
+        catch
+        {
+            RollbackCommittedFiles(journal);
+            throw;
+        }
+        finally
+        {
+            TryDeleteDirectory(stagingRoot);
+        }
+    }
+
+    private static string GetRelativeExportPath(string outputRoot, string fullPath)
+    {
+        var relativePath = Path.GetRelativePath(outputRoot, Path.GetFullPath(fullPath));
+        if (Path.IsPathRooted(relativePath)
+            || relativePath == ".."
+            || relativePath.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+            || relativePath.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Export file path '{fullPath}' must be inside the output directory '{outputRoot}'.");
+        }
+
+        return relativePath;
+    }
+
+    private static void RollbackCommittedFiles(IReadOnlyList<CommittedFile> journal)
+    {
+        for (var i = journal.Count - 1; i >= 0; i--)
+        {
+            var entry = journal[i];
+            try
+            {
+                if (File.Exists(entry.TargetPath))
+                {
+                    File.Delete(entry.TargetPath);
+                }
+
+                if (entry.BackupPath is not null && File.Exists(entry.BackupPath))
+                {
+                    var targetDirectory = Path.GetDirectoryName(entry.TargetPath);
+                    if (!string.IsNullOrEmpty(targetDirectory))
+                    {
+                        Directory.CreateDirectory(targetDirectory);
+                    }
+
+                    File.Move(entry.BackupPath, entry.TargetPath, overwrite: true);
+                }
+            }
+            catch
+            {
+                // ロールバック中の二次失敗は元の例外を優先する
+            }
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch
+        {
+            // ステージング領域の掃除失敗は本処理を妨げない
+        }
     }
 
     private static string BuildPlaneXml(
@@ -1113,7 +1285,6 @@ public static class Xflr5Exporter
     private static (double AreaM2, double SpanM, double MacM) ComputeWingReferenceDimensions(ExportWing wing)
     {
         var halfArea = 0.0;
-        var halfProjectedSpan = 0.0;
         var halfMacNum = 0.0;
 
         for (var i = 1; i < wing.Sections.Count; i++)
@@ -1121,20 +1292,20 @@ public static class Xflr5Exporter
             var a = wing.Sections[i - 1];
             var b = wing.Sections[i];
             var dy = b.SpanM - a.SpanM;
-            var dyProj = b.ProjSpanM - a.ProjSpanM;
             if (dy <= 0.0)
             {
                 continue;
             }
 
             halfArea += 0.5 * (a.ChordM + b.ChordM) * dy;
-            halfProjectedSpan += Math.Max(0.0, dyProj);
             halfMacNum += dy * (a.ChordM * a.ChordM + a.ChordM * b.ChordM + b.ChordM * b.ChordM) / 3.0;
         }
 
         var factor = wing.Symmetric ? 2.0 : 1.0;
         var totalArea = factor * halfArea;
-        var totalProjectedSpan = factor * halfProjectedSpan;
+        // 翼根オフセット (Origin.Y / 先頭セクションの SpanPositionMm) を維持した対称翼でも
+        // 実翼幅と一致するよう、展開スパンではなく最終セクションの絶対投影スパンから算出する。
+        var totalProjectedSpan = factor * wing.Sections[^1].ProjSpanM;
         var mac = totalArea > 0.0 ? factor * halfMacNum / totalArea : 0.0;
         return (totalArea, totalProjectedSpan, mac);
     }

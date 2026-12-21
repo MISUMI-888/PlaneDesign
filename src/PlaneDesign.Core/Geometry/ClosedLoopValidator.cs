@@ -23,6 +23,12 @@ public static class ClosedLoopValidator
     public const double DefaultToleranceMm = 0.1;
 
     /// <summary>
+    /// 1 回の検証で受け付けるセグメント数の上限。
+    /// 端点探索の計算量とメモリ使用量を抑えるためのガード。
+    /// </summary>
+    public const int MaxSegments = 10_000;
+
+    /// <summary>
     /// セグメント群が閉ループを構成しているかを検証し、許容誤差を超える開いた端点を検出する。
     /// </summary>
     public static ClosedLoopValidationResult Validate(
@@ -32,6 +38,12 @@ public static class ClosedLoopValidator
     {
         ArgumentNullException.ThrowIfNull(segments);
         NumericGuards.EnsureNonNegative(toleranceMm, nameof(toleranceMm));
+        if (segments.Count > MaxSegments)
+        {
+            throw new ArgumentException(
+                $"セグメント数 ({segments.Count}) が上限 ({MaxSegments}) を超えています。",
+                nameof(segments));
+        }
 
         if (segments.Count == 0)
         {
@@ -63,43 +75,33 @@ public static class ClosedLoopValidator
             endpoints.Add(new EndpointRef(i, segments[i].Id, false, segments[i].EndPoint));
         }
 
-        var loopCount = CountConnectedComponents(segments.Count, endpoints, toleranceMm);
+        var cellSize = ComputeGridCellSize(toleranceMm);
+        var grid = BuildEndpointGrid(endpoints, cellSize);
+
+        var loopCount = CountConnectedComponents(segments.Count, endpoints, toleranceMm, cellSize, grid);
         var openWarnings = new List<OpenEndpointWarning>();
+        EndpointKdNode? nearestTree = null;
 
         for (var i = 0; i < endpoints.Count; i++)
         {
             var current = endpoints[i];
-            var connectedCount = 0;
-            EndpointRef? nearest = null;
-            var nearestDist = double.PositiveInfinity;
+            var proximity = SearchWithinTolerance(endpoints, segments, i, toleranceMm, cellSize, grid);
+            var connectedCount = proximity.ConnectedCount;
+            var nearestIndex = proximity.NearestIndex;
+            var nearestDist = proximity.NearestDistance;
 
-            for (var j = 0; j < endpoints.Count; j++)
+            if (connectedCount == 0)
             {
-                if (i == j) continue;
-                var candidate = endpoints[j];
-
-                // 同一セグメントの反対側端点は、非縮退の自己閉合セグメント (全周円弧など) の場合のみ接続候補に含める
-                if (current.SegmentIndex == candidate.SegmentIndex
-                    && !IsSelfClosingCandidate(segments[current.SegmentIndex], toleranceMm))
-                {
-                    continue;
-                }
-
-                var dist = current.Position.DistanceTo(candidate.Position);
-                if (dist < nearestDist)
-                {
-                    nearestDist = dist;
-                    nearest = candidate;
-                }
-
-                if (dist <= toleranceMm)
-                {
-                    connectedCount++;
-                }
+                // 許容誤差内に候補がない場合は、警告メッセージ用の真の最近傍を kd-tree で求める。
+                nearestTree ??= BuildEndpointKdTree(endpoints);
+                var exactNearest = SearchNearestWithKdTree(nearestTree, endpoints, segments, i, toleranceMm);
+                nearestIndex = exactNearest.Index;
+                nearestDist = exactNearest.Distance;
             }
 
             if (connectedCount == 0)
             {
+                var nearest = nearestIndex >= 0 ? endpoints[nearestIndex] : null;
                 var endLabel = current.IsStart ? "始点" : "終点";
                 var distText = nearest is not null
                     ? $"最近傍端点との距離: {nearestDist:F3}mm (許容値: {toleranceMm:F3}mm)"
@@ -210,10 +212,129 @@ public static class ClosedLoopValidator
         _ => false
     };
 
+    private static double ComputeGridCellSize(double toleranceMm)
+    {
+        if (toleranceMm <= 0.0)
+        {
+            // 許容誤差 0 では完全一致する端点のみが接続する。正のセル幅なら同一座標は同じセルに入る。
+            return 1.0;
+        }
+
+        // 境界上 (距離 == tolerance) の点が除算の丸めで 2 セル離れて見落とされないよう、
+        // セル幅を許容誤差よりごく僅かに広げる。
+        var cellSize = toleranceMm * (1.0 + 1e-9);
+        return double.IsFinite(cellSize) && cellSize > 0.0 ? cellSize : toleranceMm;
+    }
+
+    private static long ToCellCoordinate(double value, double cellSize)
+    {
+        var cell = Math.Floor(value / cellSize);
+        if (double.IsNaN(cell))
+        {
+            return 0;
+        }
+        if (cell >= long.MaxValue)
+        {
+            return long.MaxValue;
+        }
+        if (cell <= long.MinValue)
+        {
+            return long.MinValue;
+        }
+        return (long)cell;
+    }
+
+    private static Dictionary<(long X, long Y), List<int>> BuildEndpointGrid(
+        IReadOnlyList<EndpointRef> endpoints,
+        double cellSize)
+    {
+        var grid = new Dictionary<(long X, long Y), List<int>>(endpoints.Count);
+        for (var i = 0; i < endpoints.Count; i++)
+        {
+            var position = endpoints[i].Position;
+            var key = (
+                ToCellCoordinate(position.X, cellSize),
+                ToCellCoordinate(position.Y, cellSize));
+            if (!grid.TryGetValue(key, out var bucket))
+            {
+                bucket = [];
+                grid[key] = bucket;
+            }
+            bucket.Add(i);
+        }
+        return grid;
+    }
+
+    private readonly record struct ProximitySearchResult(
+        int ConnectedCount,
+        int NearestIndex,
+        double NearestDistance);
+
+    private static ProximitySearchResult SearchWithinTolerance(
+        IReadOnlyList<EndpointRef> endpoints,
+        IReadOnlyList<Segment2D> segments,
+        int endpointIndex,
+        double toleranceMm,
+        double cellSize,
+        Dictionary<(long X, long Y), List<int>> grid)
+    {
+        var current = endpoints[endpointIndex];
+        var cellX = ToCellCoordinate(current.Position.X, cellSize);
+        var cellY = ToCellCoordinate(current.Position.Y, cellSize);
+        // 同一セグメントの反対側端点は、非縮退の自己閉合セグメント (全周円弧など) の場合のみ接続候補に含める
+        var selfClosing = IsSelfClosingCandidate(segments[current.SegmentIndex], toleranceMm);
+
+        var connectedCount = 0;
+        var nearestIndex = -1;
+        var nearestDistance = double.PositiveInfinity;
+
+        for (var dx = -1; dx <= 1; dx++)
+        {
+            for (var dy = -1; dy <= 1; dy++)
+            {
+                if (!grid.TryGetValue((cellX + dx, cellY + dy), out var bucket))
+                {
+                    continue;
+                }
+
+                foreach (var j in bucket)
+                {
+                    if (j == endpointIndex)
+                    {
+                        continue;
+                    }
+
+                    var candidate = endpoints[j];
+                    if (current.SegmentIndex == candidate.SegmentIndex && !selfClosing)
+                    {
+                        continue;
+                    }
+
+                    var dist = current.Position.DistanceTo(candidate.Position);
+                    if (dist <= toleranceMm)
+                    {
+                        connectedCount++;
+                    }
+
+                    if (dist < nearestDistance
+                        || (dist == nearestDistance && (nearestIndex < 0 || j < nearestIndex)))
+                    {
+                        nearestDistance = dist;
+                        nearestIndex = j;
+                    }
+                }
+            }
+        }
+
+        return new ProximitySearchResult(connectedCount, nearestIndex, nearestDistance);
+    }
+
     private static int CountConnectedComponents(
         int segmentCount,
         IReadOnlyList<EndpointRef> endpoints,
-        double toleranceMm)
+        double toleranceMm,
+        double cellSize,
+        Dictionary<(long X, long Y), List<int>> grid)
     {
         var parent = new int[segmentCount];
         for (var i = 0; i < segmentCount; i++)
@@ -224,27 +345,213 @@ public static class ClosedLoopValidator
         var components = segmentCount;
         for (var i = 0; i < endpoints.Count; i++)
         {
-            for (var j = i + 1; j < endpoints.Count; j++)
+            var current = endpoints[i];
+            var cellX = ToCellCoordinate(current.Position.X, cellSize);
+            var cellY = ToCellCoordinate(current.Position.Y, cellSize);
+            for (var dx = -1; dx <= 1; dx++)
             {
-                if (endpoints[i].SegmentIndex == endpoints[j].SegmentIndex)
+                for (var dy = -1; dy <= 1; dy++)
                 {
-                    continue;
-                }
-
-                if (endpoints[i].Position.DistanceTo(endpoints[j].Position) <= toleranceMm)
-                {
-                    var ra = Find(parent, endpoints[i].SegmentIndex);
-                    var rb = Find(parent, endpoints[j].SegmentIndex);
-                    if (ra != rb)
+                    if (!grid.TryGetValue((cellX + dx, cellY + dy), out var bucket))
                     {
-                        parent[rb] = ra;
-                        components--;
+                        continue;
+                    }
+
+                    foreach (var j in bucket)
+                    {
+                        if (j <= i)
+                        {
+                            continue;
+                        }
+
+                        var candidate = endpoints[j];
+                        if (current.SegmentIndex == candidate.SegmentIndex)
+                        {
+                            continue;
+                        }
+
+                        if (current.Position.DistanceTo(candidate.Position) <= toleranceMm)
+                        {
+                            var ra = Find(parent, current.SegmentIndex);
+                            var rb = Find(parent, candidate.SegmentIndex);
+                            if (ra != rb)
+                            {
+                                parent[rb] = ra;
+                                components--;
+                            }
+                        }
                     }
                 }
             }
         }
 
         return components;
+    }
+
+    private static (int Index, double Distance) SearchNearestWithKdTree(
+        EndpointKdNode? root,
+        IReadOnlyList<EndpointRef> endpoints,
+        IReadOnlyList<Segment2D> segments,
+        int endpointIndex,
+        double toleranceMm)
+    {
+        var query = endpoints[endpointIndex];
+        var selfClosing = IsSelfClosingCandidate(segments[query.SegmentIndex], toleranceMm);
+        var bestIndex = -1;
+        var bestDistance = double.PositiveInfinity;
+
+        Visit(root);
+
+        return (bestIndex, bestDistance);
+
+        void Visit(EndpointKdNode? node)
+        {
+            if (node is null)
+            {
+                return;
+            }
+
+            if (bestIndex >= 0)
+            {
+                var margin = Math.Max(1e-9, bestDistance * 1e-12);
+                if (MinDistanceToBounds(node, query.Position) > bestDistance + margin)
+                {
+                    return;
+                }
+            }
+
+            var candidateIndex = node.EndpointIndex;
+            if (candidateIndex != endpointIndex)
+            {
+                var candidate = endpoints[candidateIndex];
+                if (candidate.SegmentIndex != query.SegmentIndex || selfClosing)
+                {
+                    var dist = query.Position.DistanceTo(candidate.Position);
+                    if (dist < bestDistance
+                        || (dist == bestDistance && (bestIndex < 0 || candidateIndex < bestIndex)))
+                    {
+                        bestDistance = dist;
+                        bestIndex = candidateIndex;
+                    }
+                }
+            }
+
+            var left = node.Left;
+            var right = node.Right;
+            if (left is not null && right is not null)
+            {
+                var leftLower = MinDistanceToBounds(left, query.Position);
+                var rightLower = MinDistanceToBounds(right, query.Position);
+                if (leftLower <= rightLower)
+                {
+                    Visit(left);
+                    Visit(right);
+                }
+                else
+                {
+                    Visit(right);
+                    Visit(left);
+                }
+            }
+            else
+            {
+                Visit(left);
+                Visit(right);
+            }
+        }
+    }
+
+    private static double MinDistanceToBounds(EndpointKdNode node, Point2D point)
+    {
+        var dx = point.X < node.MinX ? node.MinX - point.X
+            : point.X > node.MaxX ? point.X - node.MaxX
+            : 0.0;
+        var dy = point.Y < node.MinY ? node.MinY - point.Y
+            : point.Y > node.MaxY ? point.Y - node.MaxY
+            : 0.0;
+        return Math.Sqrt(dx * dx + dy * dy);
+    }
+
+    private static EndpointKdNode? BuildEndpointKdTree(IReadOnlyList<EndpointRef> endpoints)
+    {
+        if (endpoints.Count == 0)
+        {
+            return null;
+        }
+
+        var indices = new int[endpoints.Count];
+        for (var i = 0; i < indices.Length; i++)
+        {
+            indices[i] = i;
+        }
+
+        var comparerX = new EndpointCoordinateComparer(endpoints, useX: true);
+        var comparerY = new EndpointCoordinateComparer(endpoints, useX: false);
+        return BuildEndpointKdNode(endpoints, indices, 0, endpoints.Count, comparerX, comparerY);
+    }
+
+    private static EndpointKdNode? BuildEndpointKdNode(
+        IReadOnlyList<EndpointRef> endpoints,
+        int[] indices,
+        int start,
+        int count,
+        IComparer<int> comparerX,
+        IComparer<int> comparerY)
+    {
+        if (count <= 0)
+        {
+            return null;
+        }
+
+        var minX = double.PositiveInfinity;
+        var maxX = double.NegativeInfinity;
+        var minY = double.PositiveInfinity;
+        var maxY = double.NegativeInfinity;
+        for (var k = start; k < start + count; k++)
+        {
+            var position = endpoints[indices[k]].Position;
+            if (position.X < minX) minX = position.X;
+            if (position.X > maxX) maxX = position.X;
+            if (position.Y < minY) minY = position.Y;
+            if (position.Y > maxY) maxY = position.Y;
+        }
+
+        var useX = maxX - minX >= maxY - minY;
+        Array.Sort(indices, start, count, useX ? comparerX : comparerY);
+
+        var mid = start + count / 2;
+        var endpointIndex = indices[mid];
+        var leftCount = mid - start;
+        var left = BuildEndpointKdNode(endpoints, indices, start, leftCount, comparerX, comparerY);
+        var rightStart = mid + 1;
+        var right = BuildEndpointKdNode(endpoints, indices, rightStart, start + count - rightStart, comparerX, comparerY);
+
+        return new EndpointKdNode(endpointIndex, left, right, minX, maxX, minY, maxY);
+    }
+
+    private sealed record EndpointKdNode(
+        int EndpointIndex,
+        EndpointKdNode? Left,
+        EndpointKdNode? Right,
+        double MinX,
+        double MaxX,
+        double MinY,
+        double MaxY);
+
+    private sealed class EndpointCoordinateComparer(IReadOnlyList<EndpointRef> endpoints, bool useX) : IComparer<int>
+    {
+        public int Compare(int a, int b)
+        {
+            var pa = endpoints[a].Position;
+            var pb = endpoints[b].Position;
+            if (useX)
+            {
+                var cmpX = pa.X.CompareTo(pb.X);
+                return cmpX != 0 ? cmpX : pa.Y.CompareTo(pb.Y);
+            }
+            var cmpY = pa.Y.CompareTo(pb.Y);
+            return cmpY != 0 ? cmpY : pa.X.CompareTo(pb.X);
+        }
     }
 
     private static int Find(int[] parent, int x)

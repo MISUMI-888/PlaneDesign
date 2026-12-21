@@ -307,11 +307,13 @@ public sealed class DocumentSessionController : IDisposable
                 throw new InvalidOperationException("Cannot save an in-memory project without a file path. Use SaveAs instead.");
             }
 
+            var allowRecreateIfDeleted = _state == SyncState.FileDeleted || !File.Exists(_currentFilePath);
             result = _repository.Save(
                 _currentFilePath,
                 _currentProject,
                 expectedRevision: _lastSyncedRevision,
-                operationSource);
+                operationSource,
+                allowRecreateIfDeleted: allowRecreateIfDeleted);
 
             ApplyCleanSaveResultLocked(result);
         }
@@ -457,7 +459,8 @@ public sealed class DocumentSessionController : IDisposable
                     break;
 
                 case ConflictResolutionChoice.KeepLocalAndOverwriteOnNextSave:
-                    _lastSyncedRevision = _pendingConflict!.DiskRevision;
+                    _cleanProjectReference = _pendingConflict!.DiskProject;
+                    _lastSyncedRevision = _pendingConflict.DiskRevision;
                     _hasUnsavedChanges = true;
                     if (_pendingConflictDiskSha256 is not null)
                     {

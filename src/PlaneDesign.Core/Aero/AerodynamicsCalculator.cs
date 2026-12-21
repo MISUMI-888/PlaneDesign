@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using PlaneDesign.Core.Models;
 
 namespace PlaneDesign.Core.Aero;
@@ -72,7 +73,11 @@ public sealed record ExactAeroResult(
     double VTailVolumeCoeffCv,
     double CruiseSpeedMs,
     double RepresentativeRe,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings)
+{
+    [JsonIgnore]
+    public double AerodynamicCenter25XMm => MacLeadingEdgeXMm + 0.25 * ExactMacM * 1000.0;
+}
 
 /// <summary>
 /// プロジェクト全体に対する大気物性・xlsx 互換値・厳密値の統合サマリー。

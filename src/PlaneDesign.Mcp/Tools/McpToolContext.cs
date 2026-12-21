@@ -386,6 +386,7 @@ public sealed class McpToolContext
         or PathAccessDeniedException
         or UnsupportedSchemaVersionException
         or ProjectCorruptedException
+        or KeyNotFoundException
         or ArgumentException
         or FormatException
         or InvalidOperationException

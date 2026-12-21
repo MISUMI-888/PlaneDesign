@@ -1,0 +1,209 @@
+{
+  "schemaVersion": 1,
+  "projectId": "0b21b750-c9eb-4ec9-8f6b-65788fc797e1",
+  "revision": 1,
+  "name": "TwinVTailHTailSample",
+  "updatedAtUtc": "2026-12-20T09:13:56.2208165+00:00",
+  "parts": [
+    {
+      "partType": "fuselage",
+      "centerlineZ": [],
+      "widthProfile": [],
+      "topProfile": [],
+      "bottomProfile": [],
+      "stations": [
+        {
+          "xMm": 0,
+          "preset": "Ellipse",
+          "widthMm": 36,
+          "topHeightMm": 20,
+          "bottomHeightMm": 16,
+          "cornerRadiusMm": 0,
+          "topWidthRatio": 1,
+          "interpolation": "Linear",
+          "customContour": null
+        },
+        {
+          "xMm": 180,
+          "preset": "RoundedRectangle",
+          "widthMm": 60,
+          "topHeightMm": 32,
+          "bottomHeightMm": 24,
+          "cornerRadiusMm": 5,
+          "topWidthRatio": 1,
+          "interpolation": "Linear",
+          "customContour": null
+        },
+        {
+          "xMm": 420,
+          "preset": "Ellipse",
+          "widthMm": 24,
+          "topHeightMm": 16,
+          "bottomHeightMm": 12,
+          "cornerRadiusMm": 0,
+          "topWidthRatio": 1,
+          "interpolation": "Linear",
+          "customContour": null
+        }
+      ],
+      "hollowZones": [],
+      "filletConfig": {
+        "extensionTabWidthMm": 8,
+        "extensionTabLengthMm": 8,
+        "outerTabCornerRadiusMm": 0
+      },
+      "id": "47658343-8cc8-436f-ac64-7fa399412e4a",
+      "name": "Fuselage",
+      "kind": "Fuselage",
+      "role": "Fuselage",
+      "symmetry": true,
+      "origin": {
+        "x": 0,
+        "y": 0,
+        "z": 0,
+        "isFinite": true
+      }
+    },
+    {
+      "partType": "wing",
+      "sections": [
+        {
+          "spanPositionMm": 0,
+          "chordMm": 160,
+          "xOffsetMm": 100,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        },
+        {
+          "spanPositionMm": 350,
+          "chordMm": 110,
+          "xOffsetMm": 120,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        }
+      ],
+      "spanEditMode": "ProjectedSpan",
+      "wingFillet": null,
+      "plateThicknessMm": 3,
+      "id": "6d5d417f-f84d-40f2-8627-a485f68ac803",
+      "name": "MainWing",
+      "kind": "MainWing",
+      "role": "MainWing",
+      "symmetry": true,
+      "origin": {
+        "x": 0,
+        "y": 0,
+        "z": 22,
+        "isFinite": true
+      }
+    },
+    {
+      "partType": "wing",
+      "sections": [
+        {
+          "spanPositionMm": 0,
+          "chordMm": 75,
+          "xOffsetMm": 0,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        },
+        {
+          "spanPositionMm": 120,
+          "chordMm": 75,
+          "xOffsetMm": 0,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        }
+      ],
+      "spanEditMode": "ProjectedSpan",
+      "wingFillet": null,
+      "plateThicknessMm": 3,
+      "id": "8e0a4147-cff5-4ea6-919c-b5574f647ba7",
+      "name": "HTail",
+      "kind": "HTail",
+      "role": "HorizontalTail",
+      "symmetry": true,
+      "origin": {
+        "x": 370,
+        "y": 0,
+        "z": 10,
+        "isFinite": true
+      }
+    },
+    {
+      "partType": "wing",
+      "sections": [
+        {
+          "spanPositionMm": 0,
+          "chordMm": 80,
+          "xOffsetMm": 0,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        },
+        {
+          "spanPositionMm": 100,
+          "chordMm": 50,
+          "xOffsetMm": 20,
+          "dihedralDeg": 0,
+          "incidenceDeg": 0,
+          "washoutDeg": 0,
+          "airfoilId": null,
+          "chordPanels": 13,
+          "spanPanels": 12
+        }
+      ],
+      "spanEditMode": "ProjectedSpan",
+      "wingFillet": null,
+      "plateThicknessMm": 3,
+      "id": "788c29dd-0e0b-4ddc-9b7d-031f2fbdb465",
+      "name": "VTail",
+      "kind": "VTail",
+      "role": "VerticalTail",
+      "symmetry": true,
+      "origin": {
+        "x": 370,
+        "y": 120,
+        "z": 10,
+        "isFinite": true
+      }
+    }
+  ],
+  "airfoils": [],
+  "aeroSettings": {
+    "temperatureC": 20,
+    "pressureHpa": 1013.25,
+    "densityOverrideKgM3": null,
+    "kinematicViscosityOverrideM2S": null,
+    "assumedSpeedOverrideMs": null
+  },
+  "weightSettings": {
+    "foamDensityGPerCm3": 0.0104,
+    "isMultiEngine": false,
+    "isAutonomous": false,
+    "customItems": null,
+    "propulsionLayout": "Single"
+  },
+  "aeroEdgeMapping": null,
+  "polarReynolds": null,
+  "notes": ""
+}

@@ -11,8 +11,12 @@ namespace PlaneDesign.Mcp.Tools;
 public sealed class McpToolRegistry : IMcpToolDispatcher
 {
     private readonly McpToolContext _context;
-    private readonly ProjectAndGeometryToolHandlers _projectAndGeometryHandlers;
-    private readonly AeroExportHistoryToolHandlers _aeroExportHistoryHandlers;
+    private readonly ProjectToolHandlers _projectHandlers;
+    private readonly GeometryToolHandlers _geometryHandlers;
+    private readonly SectionToolHandlers _sectionHandlers;
+    private readonly AeroWeightToolHandlers _aeroWeightHandlers;
+    private readonly ExportToolHandlers _exportHandlers;
+    private readonly HistoryToolHandlers _historyHandlers;
     private readonly IReadOnlyList<McpToolDefinition> _allTools;
 
     public McpToolRegistry(
@@ -20,15 +24,22 @@ public sealed class McpToolRegistry : IMcpToolDispatcher
         int maxHistoryGenerations = ProjectRepository.DefaultMaxHistoryGenerations)
     {
         _context = new McpToolContext(allowedRoot, maxHistoryGenerations);
-        _aeroExportHistoryHandlers = new AeroExportHistoryToolHandlers(_context);
-        _projectAndGeometryHandlers = new ProjectAndGeometryToolHandlers(
-            _context,
-            DispatchAdditionalBatchMutation);
+        _projectHandlers = new ProjectToolHandlers(_context);
+        _geometryHandlers = new GeometryToolHandlers(_context);
+        _sectionHandlers = new SectionToolHandlers(_context);
+        _aeroWeightHandlers = new AeroWeightToolHandlers(_context);
+        _exportHandlers = new ExportToolHandlers(_context);
+        _historyHandlers = new HistoryToolHandlers(_context, DispatchBatchMutation);
 
-        _allTools = _projectAndGeometryHandlers
-            .GetToolDefinitions()
-            .Concat(_aeroExportHistoryHandlers.GetToolDefinitions())
-            .ToArray();
+        _allTools =
+        [
+            .. _projectHandlers.GetToolDefinitions(),
+            .. _geometryHandlers.GetToolDefinitions(),
+            .. _sectionHandlers.GetToolDefinitions(),
+            .. _aeroWeightHandlers.GetToolDefinitions(),
+            .. _exportHandlers.GetToolDefinitions(),
+            .. _historyHandlers.GetToolDefinitions()
+        ];
     }
 
     public IReadOnlyList<McpToolDefinition> ListTools() => _allTools;
@@ -46,14 +57,34 @@ public sealed class McpToolRegistry : IMcpToolDispatcher
                 });
         }
 
-        if (_projectAndGeometryHandlers.TryHandle(toolName, arguments, out var projectResult))
+        if (_projectHandlers.TryHandle(toolName, arguments, out var projectResult))
         {
             return projectResult;
         }
 
-        if (_aeroExportHistoryHandlers.TryHandle(toolName, arguments, out var aeroResult))
+        if (_geometryHandlers.TryHandle(toolName, arguments, out var geometryResult))
         {
-            return aeroResult;
+            return geometryResult;
+        }
+
+        if (_sectionHandlers.TryHandle(toolName, arguments, out var sectionResult))
+        {
+            return sectionResult;
+        }
+
+        if (_aeroWeightHandlers.TryHandle(toolName, arguments, out var aeroWeightResult))
+        {
+            return aeroWeightResult;
+        }
+
+        if (_exportHandlers.TryHandle(toolName, arguments, out var exportResult))
+        {
+            return exportResult;
+        }
+
+        if (_historyHandlers.TryHandle(toolName, arguments, out var historyResult))
+        {
+            return historyResult;
         }
 
         return new McpToolExecutionResult(
@@ -65,17 +96,26 @@ public sealed class McpToolRegistry : IMcpToolDispatcher
             });
     }
 
-    private (bool Handled, PlaneProject Updated, object? Details) DispatchAdditionalBatchMutation(
+    private (bool Handled, PlaneProject Updated, object? Details) DispatchBatchMutation(
         string toolName,
         PlaneProject current,
         JsonElement args)
     {
-        var handled = _aeroExportHistoryHandlers.TryApplyMutation(
-            toolName,
-            current,
-            args,
-            out var updated,
-            out var details);
-        return (handled, updated, details);
+        if (_geometryHandlers.TryApplyMutation(toolName, current, args, out var geometryUpdated, out var geometryDetails))
+        {
+            return (true, geometryUpdated, geometryDetails);
+        }
+
+        if (_sectionHandlers.TryApplyMutation(toolName, current, args, out var sectionUpdated, out var sectionDetails))
+        {
+            return (true, sectionUpdated, sectionDetails);
+        }
+
+        if (_aeroWeightHandlers.TryApplyMutation(toolName, current, args, out var aeroUpdated, out var aeroDetails))
+        {
+            return (true, aeroUpdated, aeroDetails);
+        }
+
+        return (false, current, null);
     }
 }

@@ -104,9 +104,11 @@
 
                 <MenuItem Header="パーツ(_P)">
                     <MenuItem Header="胴体を追加(_F)" Click="AddFuselageMenu_Click" />
+                    <MenuItem Header="エンジンナセル / ブーム (左右対称) を追加(_N)" Click="AddNacelleMenu_Click" />
                     <MenuItem Header="主翼を追加(_W)" Click="AddMainWingMenu_Click" />
                     <MenuItem Header="水平尾翼を追加(_H)" Click="AddHTailMenu_Click" />
                     <MenuItem Header="垂直尾翼を追加(_V)" Click="AddVTailMenu_Click" />
+                    <MenuItem Header="双尾翼 (左右対称垂直尾翼) を追加(_B)" Click="AddTwinVTailMenu_Click" />
                     <MenuItem Header="V字尾翼を追加(_A)" Click="AddVTailAngledMenu_Click" />
                     <MenuItem Header="カナード翼を追加(_C)" Click="AddCanardMenu_Click" />
                     <MenuItem Header="カスタムスケッチを追加(_K)" Click="AddCustomMenu_Click" />
@@ -379,26 +381,8 @@
                     <ColumnDefinition x:Name="RightColDef" Width="*" MinWidth="120" />
                 </Grid.ColumnDefinitions>
 
-                <controls:CadViewportControl x:Name="TopViewport"
-                                             Grid.Row="0"
-                                             Grid.Column="0"
-                                             Margin="1"
-                                             ViewportKey="TopXY"
-                                             Title="上面図 (XY)"
-                                             Mode="TopXY"
-                                             ViewModel="{Binding}" />
-
-                <controls:CadViewportControl x:Name="SideViewport"
-                                             Grid.Row="0"
-                                             Grid.Column="2"
-                                             Margin="1"
-                                             ViewportKey="SideXZ"
-                                             Title="側面図 (XZ)"
-                                             Mode="SideXZ"
-                                             ViewModel="{Binding}" />
-
                 <controls:CadViewportControl x:Name="FrontViewport"
-                                             Grid.Row="2"
+                                             Grid.Row="0"
                                              Grid.Column="0"
                                              Margin="1"
                                              ViewportKey="FrontYZ"
@@ -407,12 +391,30 @@
                                              ViewModel="{Binding}" />
 
                 <controls:CadViewportControl x:Name="SectionViewport"
-                                             Grid.Row="2"
+                                             Grid.Row="0"
                                              Grid.Column="2"
                                              Margin="1"
                                              ViewportKey="Section"
                                              Title="断面 A–A"
                                              Mode="Section"
+                                             ViewModel="{Binding}" />
+
+                <controls:CadViewportControl x:Name="TopViewport"
+                                             Grid.Row="2"
+                                             Grid.Column="0"
+                                             Margin="1"
+                                             ViewportKey="TopXY"
+                                             Title="上面図 (XY)"
+                                             Mode="TopXY"
+                                             ViewModel="{Binding}" />
+
+                <controls:CadViewportControl x:Name="SideViewport"
+                                             Grid.Row="2"
+                                             Grid.Column="2"
+                                             Margin="1"
+                                             ViewportKey="SideXZ"
+                                             Title="側面図 (XZ)"
+                                             Mode="SideXZ"
                                              ViewModel="{Binding}" />
 
                 <GridSplitter x:Name="ViewportVerticalSplitter"
@@ -479,12 +481,45 @@
 
                         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                             <StackPanel>
+                                <GroupBox Header="プロジェクト" Margin="0,0,0,4">
+                                    <DockPanel>
+                                        <Button x:Name="ApplyProjectNameButton"
+                                                DockPanel.Dock="Right"
+                                                Style="{StaticResource Win2kButtonStyle}"
+                                                Content="改名"
+                                                Padding="6,1"
+                                                Margin="4,0,0,0"
+                                                Click="ApplyProjectNameButton_Click" />
+                                        <TextBlock Text="名称:" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                        <TextBox x:Name="ProjectNameTextBox"
+                                                 Style="{StaticResource Win2kTextBoxStyle}"
+                                                 KeyDown="ProjectNameTextBox_KeyDown" />
+                                    </DockPanel>
+                                </GroupBox>
+
                                 <GroupBox Header="選択パーツ" Margin="0,0,0,4">
-                                    <TextBlock x:Name="SelectedPartInfoText"
-                                               FontFamily="{StaticResource Win2kMonoFontFamily}"
-                                               FontSize="{StaticResource Win2kFontSize}"
-                                               TextWrapping="Wrap"
-                                               Text="パーツ未選択" />
+                                    <StackPanel>
+                                        <DockPanel x:Name="SelectedPartRenamePanel"
+                                                   Margin="0,0,0,4"
+                                                   Visibility="Collapsed">
+                                            <Button x:Name="ApplyPartNameButton"
+                                                    DockPanel.Dock="Right"
+                                                    Style="{StaticResource Win2kButtonStyle}"
+                                                    Content="改名"
+                                                    Padding="6,1"
+                                                    Margin="4,0,0,0"
+                                                    Click="ApplyPartNameButton_Click" />
+                                            <TextBlock Text="名称:" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                            <TextBox x:Name="SelectedPartNameTextBox"
+                                                     Style="{StaticResource Win2kTextBoxStyle}"
+                                                     KeyDown="SelectedPartNameTextBox_KeyDown" />
+                                        </DockPanel>
+                                        <TextBlock x:Name="SelectedPartInfoText"
+                                                   FontFamily="{StaticResource Win2kMonoFontFamily}"
+                                                   FontSize="{StaticResource Win2kFontSize}"
+                                                   TextWrapping="Wrap"
+                                                   Text="パーツ未選択" />
+                                    </StackPanel>
                                 </GroupBox>
 
                                 <GroupBox x:Name="PartDimensionsGroupBox"
@@ -509,6 +544,11 @@
                                             <TextBlock Grid.Column="4" Text="Z:" VerticalAlignment="Center" Margin="0,0,2,0" />
                                             <TextBox x:Name="PartOriginZTextBox" Grid.Column="5" Style="{StaticResource Win2kTextBoxStyle}" KeyDown="DimensionTextBox_KeyDown" />
                                         </Grid>
+
+                                        <CheckBox x:Name="PartSymmetryCheckBox"
+                                                  Content="左右対称 (Symmetry)"
+                                                  Margin="0,0,0,4"
+                                                  Click="PartSymmetryCheckBox_Click" />
 
                                         <!-- Fuselage Station Editor -->
                                         <StackPanel x:Name="FuselageDimensionPanel" Visibility="Collapsed">
@@ -701,6 +741,46 @@
                                                 <TextBlock Grid.Row="2" Grid.Column="2" Text="ねじり°:" VerticalAlignment="Center" Margin="0,0,3,0" />
                                                 <TextBox x:Name="WingSectionWashoutTextBox" Grid.Row="2" Grid.Column="3" Style="{StaticResource Win2kTextBoxStyle}" Margin="0,0,0,0" KeyDown="DimensionTextBox_KeyDown" />
                                             </Grid>
+
+                                            <Border BorderThickness="0,1,0,0"
+                                                    BorderBrush="{StaticResource Win2kShadowBrush}"
+                                                    Margin="0,4,0,4"
+                                                    Padding="0,4,0,0">
+                                                <StackPanel>
+                                                    <CheckBox x:Name="WingFilletEnabledCheckBox"
+                                                              Content="翼胴フィレット有効"
+                                                              Margin="0,0,0,3"
+                                                              Click="WingFilletEnabledCheckBox_Click" />
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="*" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="*" />
+                                                        </Grid.ColumnDefinitions>
+
+                                                        <TextBlock x:Name="WingFilletRadiusLabel"
+                                                                   Grid.Column="0"
+                                                                   Text="R(mm):"
+                                                                   VerticalAlignment="Center"
+                                                                   Margin="0,0,3,0" />
+                                                        <TextBox x:Name="WingFilletRadiusTextBox"
+                                                                 Grid.Column="1"
+                                                                 Style="{StaticResource Win2kTextBoxStyle}"
+                                                                 Margin="0,0,6,0"
+                                                                 KeyDown="DimensionTextBox_KeyDown" />
+                                                        <TextBlock x:Name="WingFilletBlockCountLabel"
+                                                                   Grid.Column="2"
+                                                                   Text="ブロック:"
+                                                                   VerticalAlignment="Center"
+                                                                   Margin="0,0,3,0" />
+                                                        <TextBox x:Name="WingFilletBlockCountTextBox"
+                                                                 Grid.Column="3"
+                                                                 Style="{StaticResource Win2kTextBoxStyle}"
+                                                                 KeyDown="DimensionTextBox_KeyDown" />
+                                                    </Grid>
+                                                </StackPanel>
+                                            </Border>
                                         </StackPanel>
 
                                         <Button x:Name="ApplyPartDimensionsButton"
@@ -755,6 +835,18 @@
                                                     Content="生成・翼型割当"
                                                     Click="GenerateNaca4Button_Click" />
                                         </Grid>
+                                    </StackPanel>
+                                </GroupBox>
+
+                                <GroupBox Header="表示設定" Margin="0,0,0,4">
+                                    <StackPanel>
+                                        <CheckBox Content="空力中心 (25% MAC) を表示"
+                                                  IsChecked="{Binding ShowAerodynamicCenter, Mode=TwoWay}"
+                                                  Margin="0,0,0,2" />
+                                        <TextBlock Text="{Binding AerodynamicCenterReadoutText}"
+                                                   FontFamily="{StaticResource Win2kMonoFontFamily}"
+                                                   Foreground="{StaticResource Win2kMutedTextBrush}"
+                                                   Margin="18,0,0,0" />
                                     </StackPanel>
                                 </GroupBox>
 
@@ -816,11 +908,30 @@
                     <TabItem Header="重量・CG">
                         <Grid>
                             <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
                                 <RowDefinition Height="*" />
                                 <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
+                            <WrapPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,4" VerticalAlignment="Center">
+                                <TextBlock Text="推進:" VerticalAlignment="Center" Margin="0,0,3,2" />
+                                <ComboBox x:Name="PropulsionLayoutComboBox"
+                                          Style="{StaticResource Win2kComboBoxStyle}"
+                                          Width="112"
+                                          Margin="0,0,6,2"
+                                          SelectionChanged="PropulsionLayoutComboBox_SelectionChanged">
+                                    <ComboBoxItem Content="単発" Tag="Single" />
+                                    <ComboBoxItem Content="双発 (左右)" Tag="TwinWingMounted" />
+                                    <ComboBoxItem Content="双発 (前後)" Tag="TwinPushPull" />
+                                    <ComboBoxItem Content="双発 (二重反転)" Tag="TwinCoaxial" />
+                                </ComboBox>
+                                <CheckBox x:Name="AutonomousCheckBox"
+                                          Content="自動操縦"
+                                          VerticalAlignment="Center"
+                                          Margin="0,0,6,2"
+                                          Click="AutonomousCheckBox_Click" />
+                            </WrapPanel>
                             <TextBox x:Name="WeightDetailsTextBox"
-                                     Grid.Row="0"
+                                     Grid.Row="1"
                                      Style="{StaticResource Win2kMultilineTextBoxStyle}"
                                      IsReadOnly="True"
                                      Height="Auto"
@@ -830,14 +941,19 @@
                                      HorizontalScrollBarVisibility="Auto"
                                      Background="{StaticResource Win2kCanvasBgBrush}"
                                      Padding="4" />
-                            <Button Grid.Row="1"
-                                    Style="{StaticResource Win2kButtonStyle}"
-                                    Content="再計算"
-                                    Width="75"
-                                    Height="23"
-                                    HorizontalAlignment="Right"
-                                    Margin="0,4,0,0"
-                                    Click="RecalculateAnalysis_Click" />
+                            <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,4,0,0">
+                                <Button Style="{StaticResource Win2kButtonStyle}"
+                                        Content="メカ・重量編集..."
+                                        Padding="8,1"
+                                        Height="23"
+                                        Margin="0,0,6,0"
+                                        Click="EditWeightItemsButton_Click" />
+                                <Button Style="{StaticResource Win2kButtonStyle}"
+                                        Content="再計算"
+                                        Width="75"
+                                        Height="23"
+                                        Click="RecalculateAnalysis_Click" />
+                            </StackPanel>
                         </Grid>
                     </TabItem>
                 </TabControl>
