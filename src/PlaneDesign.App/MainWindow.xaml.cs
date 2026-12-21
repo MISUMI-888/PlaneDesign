@@ -9,6 +9,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Media3D;
 using PlaneDesign.App.Controls;
+using PlaneDesign.App.Dialogs;
 using PlaneDesign.App.ViewModels;
 using PlaneDesign.Core.Models;
 
@@ -388,17 +389,11 @@ public partial class MainWindow : Window
 
     private void HelpGuideMenu_Click(object sender, RoutedEventArgs e)
     {
-        MessageBox.Show(
-            this,
-            "PlaneDesign 操作ガイド:\n" +
-            "・選択ツール: 各ビューで四角い制御点をビュー拘束付きでドラッグ編集\n" +
-            "・直線 / 円弧 / ベジェ: クリックでカスタム輪郭を作図（端点/中点/グリッドスナップ対応）\n" +
-            "・中ボタンドラッグ: パン / ホイール: カーソル位置中心ズーム\n" +
-            "・Esc: 操作キャンセル / 選択ツールへ戻る | Delete: 選択パーツ削除\n" +
-            "・ステータスバーの未接続警告をクリックすると該当端点へフォーカス移動します。",
-            "PlaneDesign 操作ガイド",
-            MessageBoxButton.OK,
-            MessageBoxImage.Information);
+        var dialog = new HelpGuideDialog
+        {
+            Owner = this
+        };
+        dialog.ShowDialog();
     }
 
     internal static string FormatPartKind(PartKind kind) => kind switch
