@@ -4,6 +4,7 @@
         xmlns:controls="clr-namespace:PlaneDesign.App.Controls"
         xmlns:local="clr-namespace:PlaneDesign.App"
         Title="PlaneDesign"
+        Icon="pack://application:,,,/Assets/PlaneDesign.ico"
         Height="820"
         Width="1360"
         MinHeight="600"

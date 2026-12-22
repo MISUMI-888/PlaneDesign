@@ -6,9 +6,13 @@
     <RootNamespace>PlaneDesign.App</RootNamespace>
     <AssemblyName>PlaneDesign.App</AssemblyName>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>Assets\PlaneDesign.ico</ApplicationIcon>
     <SatelliteResourceLanguages>ja;en</SatelliteResourceLanguages>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets\PlaneDesign.ico" />
+  </ItemGroup>
   <ItemGroup>
     <PackageReference Include="SkiaSharp.Views.WPF" Version="2.88.8" />
   </ItemGroup>
