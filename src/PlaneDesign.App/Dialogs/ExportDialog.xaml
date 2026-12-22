@@ -465,6 +465,7 @@
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="86" />
@@ -522,6 +523,13 @@
                                           Grid.Row="5" Grid.Column="0" Grid.ColumnSpan="2"
                                           Content="空力中心 (25% MAC) を表示"
                                           IsChecked="True"
+                                          Click="ThreeViewOption_Changed" />
+
+                                <CheckBox x:Name="ThreeViewShowDimensionsCheckBox"
+                                          Grid.Row="6" Grid.Column="0" Grid.ColumnSpan="2"
+                                          Content="各部分の寸法線を記入"
+                                          IsChecked="True"
+                                          Margin="0,4,0,0"
                                           Click="ThreeViewOption_Changed" />
                             </Grid>
                         </GroupBox>

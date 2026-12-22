@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using PlaneDesign.Core.Models;
 using PlaneDesign.Core.Pdf;
 using PlaneDesign.Core.Sections;
+using PlaneDesign.Core.Storage;
 using Xunit;
 
 namespace PlaneDesign.Tests;
@@ -1126,7 +1127,7 @@ public sealed class MasterPdfTests
         Assert.InRange(Math.Abs(page.HeightMm - 297.0), 0.0, CoordinateToleranceMm);
         Assert.NotEmpty(page.Segments);
         Assert.Contains(page.Texts, t => t.Contains("FRONT VIEW (YZ)", StringComparison.Ordinal));
-        Assert.Contains(page.Texts, t => t.Contains("TOP VIEW (XY)", StringComparison.Ordinal));
+        Assert.Contains(page.Texts, t => t.Contains("TOP VIEW (XY, NOSE UP)", StringComparison.Ordinal));
         Assert.Contains(page.Texts, t => t.Contains("SIDE VIEW (XZ)", StringComparison.Ordinal));
         Assert.Contains(page.Texts, t => t.Contains("ThreeViewSample", StringComparison.Ordinal));
 
@@ -1172,10 +1173,157 @@ public sealed class MasterPdfTests
         Assert.Contains(withAcPage.Texts, t => t.Contains("AC X=", StringComparison.Ordinal));
         Assert.Contains(withAcPage.Texts, t => t.Contains("(25%MAC)", StringComparison.Ordinal));
 
+        // タイトル欄と図中注記の AC 数値が一致すること (書式 :0.1 による桁化けの再発防止)
+        var joinedTexts = string.Join("\n", withAcPage.Texts);
+        var acOverlayMatch = Regex.Match(joinedTexts, @"AC X=([0-9.]+)mm");
+        var acTitleMatch = Regex.Match(joinedTexts, @"AC=([0-9.]+)mm");
+        Assert.True(acOverlayMatch.Success, "上面図/側面図の AC X= 注記が見つかりません。");
+        Assert.True(acTitleMatch.Success, "タイトル欄の AC= 表記が見つかりません。");
+        Assert.Equal(acOverlayMatch.Groups[1].Value, acTitleMatch.Groups[1].Value);
+
+        // 胴体ありのため断面 A-A の切断位置記号 "A" が描画される
+        Assert.Contains(withAcPage.Texts, t => t == "A");
+
         var withoutAc = ThreeViewPdfExporter.Build(project, new ThreeViewPdfOptions(ShowAerodynamicCenter: false));
         var withoutAcPage = Assert.Single(PdfStreamCoordinateExtractor.Extract(withoutAc.PdfBytes));
         Assert.DoesNotContain(withoutAcPage.Texts, t => t.Contains("AC X=", StringComparison.Ordinal));
         Assert.DoesNotContain(withoutAcPage.Texts, t => t.Contains("(25%MAC)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void ThreeViewPdf_DrawsPartDimensionsWhenEnabled_AndOmitsWhenDisabled()
+    {
+        var fuselage = new FuselagePart
+        {
+            Name = "DimFuse",
+            Kind = PartKind.Fuselage,
+            Role = PartRole.Fuselage,
+            Stations =
+            [
+                new FuselageStation(0.0, SectionPresetKind.Ellipse, 36.0, 20.0, 16.0),
+                new FuselageStation(240.0, SectionPresetKind.Ellipse, 64.0, 32.0, 32.0),
+                new FuselageStation(480.0, SectionPresetKind.Ellipse, 24.0, 16.0, 12.0)
+            ]
+        };
+        var mainWing = new WingPart
+        {
+            Name = "DimMainWing",
+            Kind = PartKind.MainWing,
+            Role = PartRole.MainWing,
+            Symmetry = true,
+            Origin = new Point3D(0.0, 0.0, 24.0),
+            Sections =
+            [
+                new WingSection(0.0, 160.0, 0.0),
+                new WingSection(380.0, 110.0, 120.0)
+            ]
+        };
+        var htail = new WingPart
+        {
+            Name = "DimHTail",
+            Kind = PartKind.HTail,
+            Role = PartRole.HorizontalTail,
+            Symmetry = true,
+            Origin = new Point3D(400.0, 0.0, 10.0),
+            Sections =
+            [
+                new WingSection(0.0, 70.0, 0.0),
+                new WingSection(120.0, 70.0, 0.0)
+            ]
+        };
+        var vtail = new WingPart
+        {
+            Name = "DimVTail",
+            Kind = PartKind.VTail,
+            Role = PartRole.VerticalTail,
+            Symmetry = true,
+            Origin = new Point3D(400.0, 0.0, 10.0),
+            Sections =
+            [
+                new WingSection(0.0, 80.0, 0.0),
+                new WingSection(90.0, 50.0, 20.0)
+            ]
+        };
+        var project = PlaneProject.CreateNew("DimTest") with
+        {
+            Parts = [fuselage, mainWing, htail, vtail]
+        };
+
+        var withDims = ThreeViewPdfExporter.Build(project, new ThreeViewPdfOptions(ShowDimensions: true));
+        Assert.True(PdfStreamCoordinateExtractor.VerifyXrefTable(withDims.PdfBytes, out var xrefError), xrefError);
+        Assert.DoesNotContain(withDims.Warnings, w => w.Contains("ASCII", StringComparison.Ordinal));
+
+        var withDimsPage = Assert.Single(PdfStreamCoordinateExtractor.Extract(withDims.PdfBytes));
+        Assert.Contains(withDimsPage.Texts, t => t.Contains("Unit: mm", StringComparison.Ordinal));
+
+        // 主要寸法（全長・全幅・各コード・高さ・全高）が単独の寸法ラベルとして描画される
+        foreach (var expected in new[] { "480", "760", "160", "110", "240", "70", "90", "80", "50", "64" })
+        {
+            Assert.Contains(withDimsPage.Texts, t => t == expected);
+        }
+
+        var withoutDims = ThreeViewPdfExporter.Build(project, new ThreeViewPdfOptions(ShowDimensions: false));
+        var withoutDimsPage = Assert.Single(PdfStreamCoordinateExtractor.Extract(withoutDims.PdfBytes));
+        Assert.DoesNotContain(withoutDimsPage.Texts, t => t.Contains("Unit: mm", StringComparison.Ordinal));
+        foreach (var absent in new[] { "760", "160", "240" })
+        {
+            Assert.DoesNotContain(withoutDimsPage.Texts, t => t == absent);
+        }
+
+        Assert.True(
+            withDimsPage.Segments.Count > withoutDimsPage.Segments.Count,
+            $"Expected extra dimension segments; with={withDimsPage.Segments.Count}, without={withoutDimsPage.Segments.Count}.");
+    }
+
+    [Fact]
+    public void ThreeViewPdf_SampleProjectsWithDimensions_ProduceValidPdfWithinPageBounds()
+    {
+        var samplesDirectory = FindSamplesDirectory();
+        var fileNames = new[]
+        {
+            "single_pusher.pdes.json",
+            "twin_boom_underwing_motors.pdes.json",
+            "twin_vtail_htail.pdes.json"
+        };
+
+        foreach (var fileName in fileNames)
+        {
+            var path = Path.Combine(samplesDirectory, fileName);
+            var project = ProjectSerializer.Deserialize(File.ReadAllText(path), path).Project;
+
+            var result = ThreeViewPdfExporter.Build(project);
+            Assert.True(
+                PdfStreamCoordinateExtractor.VerifyXrefTable(result.PdfBytes, out var xrefError),
+                $"{fileName}: {xrefError}");
+
+            var page = Assert.Single(PdfStreamCoordinateExtractor.Extract(result.PdfBytes));
+            Assert.All(page.Segments, segment =>
+            {
+                AssertWithinPage(segment.StartMm, page, fileName);
+                AssertWithinPage(segment.EndMm, page, fileName);
+            });
+        }
+    }
+
+    private static string FindSamplesDirectory()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null)
+        {
+            var candidate = Path.Combine(directory.FullName, "samples");
+            if (Directory.Exists(candidate))
+            {
+                return candidate;
+            }
+            directory = directory.Parent;
+        }
+        throw new DirectoryNotFoundException("samples ディレクトリが見つかりません。");
+    }
+
+    private static void AssertWithinPage(Point2D point, ExtractedPdfPage page, string label)
+    {
+        Assert.InRange(point.X, -0.01, page.WidthMm + 0.01);
+        Assert.InRange(point.Y, -0.01, page.HeightMm + 0.01);
     }
 
     #endregion

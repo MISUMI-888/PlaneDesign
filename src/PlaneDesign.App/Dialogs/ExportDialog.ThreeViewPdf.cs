@@ -55,7 +55,8 @@ public partial class ExportDialog
             ScaleDenominator: scaleDenom,
             SectionXMm: sectionX,
             ShowStationsAndHollow: ThreeViewShowAuxCheckBox.IsChecked == true,
-            ShowAerodynamicCenter: ThreeViewShowAcCheckBox.IsChecked == true);
+            ShowAerodynamicCenter: ThreeViewShowAcCheckBox.IsChecked == true,
+            ShowDimensions: ThreeViewShowDimensionsCheckBox.IsChecked == true);
     }
 
     private void RefreshThreeViewPreview()
