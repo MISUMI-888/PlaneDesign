@@ -992,8 +992,8 @@ public sealed class McpServerTests : IDisposable
     {
         var server = CreateServer();
         var projectPath = Path.Combine(_tempDir, "non_ascii_preflight.pdes.json");
-        var xflr5Out = Path.Combine(_tempDir, "preflight_xflr5_out");
-        var flow5Out = Path.Combine(_tempDir, "preflight_flow5_out");
+        var xflr5Out = Path.Combine(_tempDir, "preflight_xflr5_日本語");
+        var flow5Out = Path.Combine(_tempDir, "preflight_flow5_日本語");
 
         CallToolSuccess(server, 1, "create_project", new
         {

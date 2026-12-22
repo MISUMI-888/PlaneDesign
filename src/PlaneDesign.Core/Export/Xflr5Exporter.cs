@@ -139,19 +139,45 @@ public static class Xflr5Exporter
             }
         }
 
-        var planeName = string.IsNullOrWhiteSpace(project.Name) ? "Plane" : project.Name.Trim();
+        var planeName = AeroAsciiSanitizer.SanitizeIdentifier(project.Name, "Plane", out var planeNameSanitized);
+        if (planeNameSanitized)
+        {
+            warnings.Add(
+                $"Project name '{project.Name}' contained non-ASCII characters and was exported as '{planeName}'.");
+        }
+
+        var planeNotes = project.Notes ?? string.Empty;
+        if (AeroAsciiSanitizer.ContainsNonAscii(planeNotes))
+        {
+            planeNotes = AeroAsciiSanitizer.SanitizeIdentifier(planeNotes, string.Empty, out _);
+            warnings.Add(
+                "Project notes contained non-ASCII characters and were sanitized to ASCII for XFLR5 XML.");
+        }
+
+        var bodyName = string.Empty;
+        if (primaryFuselage is not null)
+        {
+            bodyName = AeroAsciiSanitizer.SanitizeIdentifier(primaryFuselage.Name, "Fuselage", out var bodyNameSanitized);
+            if (bodyNameSanitized)
+            {
+                warnings.Add(
+                    $"Fuselage name '{primaryFuselage.Name}' contained non-ASCII characters and was exported as '{bodyName}'.");
+            }
+        }
+
         var planeXml = BuildPlaneXml(
             planeName,
-            project.Notes,
+            planeNotes,
             opts,
             effectiveIncludeBody,
             primaryFuselage,
+            bodyName,
             exportWings,
             uniqueFoilNames);
         var planeXmlPath = Path.GetFullPath(Path.Combine(outputDirectory, "plane.xml"));
 
         var mainWing = exportWings.First(static w => w.Xflr5Type == "MAINWING");
-        var (refAreaM2, refSpanM, refChordM) = ComputeWingReferenceDimensions(mainWing);
+        var refDims = ComputeWingReferenceDimensions(mainWing);
 
         var polarSpecs = BuildPolarSpecs(opts);
         var pendingPolarFiles = new List<PendingFile>(polarSpecs.Count);
@@ -160,15 +186,21 @@ public static class Xflr5Exporter
         foreach (var spec in polarSpecs)
         {
             ValidatePolarSpec(spec);
+            var safePolarName = AeroAsciiSanitizer.SanitizeIdentifier(spec.Name, "Polar", out var polarNameSanitized);
+            if (polarNameSanitized)
+            {
+                warnings.Add(
+                    $"Polar name '{spec.Name}' contained non-ASCII characters and was exported as '{safePolarName}'.");
+            }
+
+            var safeSpec = polarNameSanitized ? spec with { Name = safePolarName } : spec;
             var polarXml = BuildPolarXml(
                 planeName,
-                spec,
+                safeSpec,
                 opts,
                 effectiveIncludeBody,
-                refAreaM2,
-                refSpanM,
-                refChordM);
-            var fileName = ReservePolarFileName(spec, usedPolarFileNames);
+                refDims);
+            var fileName = ReservePolarFileName(safeSpec, usedPolarFileNames);
             var polarPath = Path.GetFullPath(Path.Combine(outputDirectory, fileName));
             pendingPolarFiles.Add(new PendingFile(polarPath, polarXml));
         }
@@ -206,16 +238,15 @@ public static class Xflr5Exporter
                     continue;
                 }
 
-                var baseName = XfoilExporter.NormalizeHeaderName(sec.Foil.Name);
-                var candidate = baseName;
-                var suffix = 2;
-                while (!usedNames.Add(candidate))
-                {
-                    candidate = $"{baseName}_{suffix}";
-                    suffix++;
-                }
+                var baseName = AeroAsciiSanitizer.SanitizeIdentifier(sec.Foil.Name, "Airfoil", out var foilSanitized);
+                var candidate = AeroAsciiSanitizer.MakeUnique(baseName, usedNames);
 
-                if (!string.Equals(candidate, baseName, StringComparison.Ordinal))
+                if (foilSanitized)
+                {
+                    warnings.Add(
+                        $"Airfoil name '{sec.Foil.Name}' ({sec.Foil.Id}) contained non-ASCII characters and was exported as '{candidate}' in .dat and plane.xml.");
+                }
+                else if (!string.Equals(candidate, baseName, StringComparison.Ordinal))
                 {
                     warnings.Add(
                         $"Multiple distinct airfoils share the name '{baseName}'; renamed '{sec.Foil.Name}' ({sec.Foil.Id}) to '{candidate}' in .dat and plane.xml.");
@@ -340,6 +371,7 @@ public static class Xflr5Exporter
 
         var allWings = parts.OfType<WingPart>().ToList();
         var assignedIds = new HashSet<Guid>();
+        var usedWingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // 1. MainWing (最大 2 枚: AeroEdgeMapping -> PartRole.MainWing -> PartKind.MainWing)
         var mainCandidates = OrderPreferredParts(
@@ -370,6 +402,7 @@ public static class Xflr5Exporter
                 isMainWingSurface: true,
                 airfoilsById,
                 plateFoilCache,
+                usedWingNames,
                 warnings));
             assignedIds.Add(wing.Id);
         }
@@ -421,6 +454,7 @@ public static class Xflr5Exporter
                 isMainWingSurface: false,
                 airfoilsById,
                 plateFoilCache,
+                usedWingNames,
                 warnings));
         }
 
@@ -452,6 +486,7 @@ public static class Xflr5Exporter
                 isMainWingSurface: false,
                 airfoilsById,
                 plateFoilCache,
+                usedWingNames,
                 warnings));
         }
 
@@ -566,6 +601,7 @@ public static class Xflr5Exporter
         bool isMainWingSurface,
         IReadOnlyDictionary<Guid, AirfoilData> airfoilsById,
         IDictionary<int, AirfoilData> plateFoilCache,
+        ISet<string> usedWingNames,
         List<string> warnings)
     {
         if (wing.Sections.Count == 0)
@@ -703,6 +739,13 @@ public static class Xflr5Exporter
                 $"Wing '{wing.Name}' must have at least 2 sections (or MainWing root span > 0 for auto root extension).");
         }
 
+        // 翼根の XOffsetMm を Position.X へ繰り上げ、各セクションの xOffset を相対後退量（翼根=0）へ正規化する
+        var rootXOffsetMm = intermediate[0].XOffsetMm;
+        if (Math.Abs(rootXOffsetMm) > 1e-9)
+        {
+            originMm = originMm with { X = originMm.X + rootXOffsetMm };
+        }
+
         // H2: VTail 以外はパネルごとの投影スパン増分 dSpan を dSpan / cos(dihedral) で展開スパンへ累積変換
         var resolved = new List<ResolvedSection>(intermediate.Count);
         // オフセット維持した対称翼では先頭セクションの絶対スパン位置から展開スパンを開始する
@@ -739,7 +782,7 @@ public static class Xflr5Exporter
                 SpanM: cumulativeDevelopedMm * MmToMeter,
                 ProjSpanM: cur.ProjSpanMm * MmToMeter,
                 ChordM: cur.ChordMm * MmToMeter,
-                OffsetM: cur.XOffsetMm * MmToMeter,
+                OffsetM: (cur.XOffsetMm - rootXOffsetMm) * MmToMeter,
                 DihedralDeg: cur.DihedralDeg,
                 TwistDeg: cur.TwistDeg,
                 ChordPanels: cur.ChordPanels,
@@ -747,8 +790,24 @@ public static class Xflr5Exporter
                 Foil: cur.Foil));
         }
 
+        var baseWingName = AeroAsciiSanitizer.SanitizeIdentifier(
+            wing.Name,
+            AeroAsciiSanitizer.GetPartFallbackName(wing.Kind, wing.Role),
+            out var wingNameSanitized);
+        var exportWingName = AeroAsciiSanitizer.MakeUnique(baseWingName, usedWingNames);
+        if (wingNameSanitized)
+        {
+            warnings.Add(
+                $"Wing name '{wing.Name}' contained non-ASCII characters and was exported as '{exportWingName}'.");
+        }
+        else if (!string.Equals(exportWingName, baseWingName, StringComparison.Ordinal))
+        {
+            warnings.Add(
+                $"Duplicate wing name '{baseWingName}' renamed to '{exportWingName}' for XFLR5 export.");
+        }
+
         return new ExportWing(
-            Name: wing.Name,
+            Name: exportWingName,
             Xflr5Type: xflr5Type,
             Symmetric: symmetric,
             IsFin: isFin,
@@ -914,6 +973,7 @@ public static class Xflr5Exporter
         Xflr5ExportOptions options,
         bool effectiveIncludeBody,
         FuselagePart? fuselage,
+        string bodyName,
         IReadOnlyList<ExportWing> wings,
         IReadOnlyDictionary<Guid, string> uniqueFoilNames)
     {
@@ -933,11 +993,34 @@ public static class Xflr5Exporter
         if (options.TotalMassKg > 0.0)
         {
             sb.Append("        <Inertia>\n");
-            sb.Append("            <Point_Mass>\n");
-            AppendTag(sb, 16, "Tag", "TotalMass");
-            AppendTag(sb, 16, "Mass", FormatFixed(options.TotalMassKg, 6));
-            AppendTag(sb, 16, "coordinates", $"{FormatFixed(cog[0], 6)}, {FormatFixed(cog[1], 6)}, {FormatFixed(cog[2], 6)}");
-            sb.Append("            </Point_Mass>\n");
+            if (EquivalentInertiaPointMasses.HasNonZeroDiagonalInertia(options.InertiaKgM2))
+            {
+                var inertia = options.InertiaKgM2!;
+                var ixz = inertia.Length >= 4 ? inertia[3] : 0.0;
+                var pointMasses = EquivalentInertiaPointMasses.Build(
+                    options.TotalMassKg,
+                    cog,
+                    inertia[0],
+                    inertia[1],
+                    inertia[2],
+                    ixz);
+                foreach (var pm in pointMasses)
+                {
+                    sb.Append("            <Point_Mass>\n");
+                    AppendTag(sb, 16, "Tag", pm.Tag);
+                    AppendTag(sb, 16, "Mass", FormatFixed(pm.MassKg, 8));
+                    AppendTag(sb, 16, "coordinates", $"{FormatFixed(pm.Xm, 6)}, {FormatFixed(pm.Ym, 6)}, {FormatFixed(pm.Zm, 6)}");
+                    sb.Append("            </Point_Mass>\n");
+                }
+            }
+            else
+            {
+                sb.Append("            <Point_Mass>\n");
+                AppendTag(sb, 16, "Tag", "TotalMass");
+                AppendTag(sb, 16, "Mass", FormatFixed(options.TotalMassKg, 6));
+                AppendTag(sb, 16, "coordinates", $"{FormatFixed(cog[0], 6)}, {FormatFixed(cog[1], 6)}, {FormatFixed(cog[2], 6)}");
+                sb.Append("            </Point_Mass>\n");
+            }
             sb.Append("        </Inertia>\n");
         }
         else
@@ -949,7 +1032,7 @@ public static class Xflr5Exporter
 
         if (effectiveIncludeBody && fuselage is not null)
         {
-            AppendBodyXml(sb, fuselage);
+            AppendBodyXml(sb, fuselage, bodyName);
         }
 
         foreach (var wing in wings)
@@ -962,7 +1045,7 @@ public static class Xflr5Exporter
         return sb.ToString();
     }
 
-    private static void AppendBodyXml(StringBuilder sb, FuselagePart fuselage)
+    private static void AppendBodyXml(StringBuilder sb, FuselagePart fuselage, string bodyName)
     {
         var rightHalfFrames = new List<(double XMm, List<Point2D> RightHalf)>(fuselage.Stations.Count);
         foreach (var station in fuselage.Stations)
@@ -981,7 +1064,7 @@ public static class Xflr5Exporter
         var hoopPanels = Math.Max(8, rightHalfFrames.Max(static f => Math.Max(1, f.RightHalf.Count - 1)));
 
         sb.Append("        <body>\n");
-        AppendTag(sb, 12, "Name", fuselage.Name);
+        AppendTag(sb, 12, "Name", bodyName);
         sb.Append("            <Color>\n");
         AppendTag(sb, 16, "red", "170");
         AppendTag(sb, 16, "green", "170");
@@ -1070,7 +1153,7 @@ public static class Xflr5Exporter
             AppendTag(sb, 20, "x_number_of_panels", sec.ChordPanels.ToString(CultureInfo.InvariantCulture));
             AppendTag(sb, 20, "x_panel_distribution", "COSINE");
             AppendTag(sb, 20, "y_number_of_panels", sec.SpanPanels.ToString(CultureInfo.InvariantCulture));
-            AppendTag(sb, 20, "y_panel_distribution", "UNIFORM");
+            AppendTag(sb, 20, "y_panel_distribution", "COSINE");
             AppendTag(sb, 20, "Left_Side_FoilName", foilName);
             AppendTag(sb, 20, "Right_Side_FoilName", foilName);
             sb.Append("                </Section>\n");
@@ -1128,17 +1211,25 @@ public static class Xflr5Exporter
         ];
     }
 
+    private sealed record WingReferenceDimensions(
+        double PlanformAreaM2,
+        double PlanformSpanM,
+        double ProjectedAreaM2,
+        double ProjectedSpanM,
+        double MacM);
+
     private static string BuildPolarXml(
         string planeName,
         Xflr5PolarSpec spec,
         Xflr5ExportOptions options,
         bool effectiveIncludeBody,
-        double refAreaM2,
-        double refSpanM,
-        double refChordM)
+        WingReferenceDimensions referenceDimensions)
     {
         var analysisType = NormalizeAnalysisType(spec.AnalysisType);
         var refDims = NormalizeReferenceDimensions(spec.ReferenceDimensions);
+        var (refAreaM2, refSpanM, refChordM) = refDims == "PROJECTEDREFDIM"
+            ? (referenceDimensions.ProjectedAreaM2, referenceDimensions.ProjectedSpanM, referenceDimensions.MacM)
+            : (referenceDimensions.PlanformAreaM2, referenceDimensions.PlanformSpanM, referenceDimensions.MacM);
         var cog = spec.CogM ?? options.CogM ?? [0.0, 0.0, 0.0];
         var rawInertia = spec.InertiaKgM2 ?? options.InertiaKgM2;
         var inertia = NormalizeInertia4(rawInertia);
@@ -1282,9 +1373,10 @@ public static class Xflr5Exporter
         return candidate;
     }
 
-    private static (double AreaM2, double SpanM, double MacM) ComputeWingReferenceDimensions(ExportWing wing)
+    private static WingReferenceDimensions ComputeWingReferenceDimensions(ExportWing wing)
     {
-        var halfArea = 0.0;
+        var halfPlanformArea = 0.0;
+        var halfProjectedArea = 0.0;
         var halfMacNum = 0.0;
 
         for (var i = 1; i < wing.Sections.Count; i++)
@@ -1292,22 +1384,28 @@ public static class Xflr5Exporter
             var a = wing.Sections[i - 1];
             var b = wing.Sections[i];
             var dy = b.SpanM - a.SpanM;
-            if (dy <= 0.0)
+            if (dy > 0.0)
             {
-                continue;
+                halfPlanformArea += 0.5 * (a.ChordM + b.ChordM) * dy;
+                halfMacNum += dy * (a.ChordM * a.ChordM + a.ChordM * b.ChordM + b.ChordM * b.ChordM) / 3.0;
             }
 
-            halfArea += 0.5 * (a.ChordM + b.ChordM) * dy;
-            halfMacNum += dy * (a.ChordM * a.ChordM + a.ChordM * b.ChordM + b.ChordM * b.ChordM) / 3.0;
+            var dyProj = b.ProjSpanM - a.ProjSpanM;
+            if (dyProj > 0.0)
+            {
+                halfProjectedArea += 0.5 * (a.ChordM + b.ChordM) * dyProj;
+            }
         }
 
         var factor = wing.Symmetric ? 2.0 : 1.0;
-        var totalArea = factor * halfArea;
+        var planformArea = factor * halfPlanformArea;
+        var projectedArea = factor * halfProjectedArea;
+        var planformSpan = factor * wing.Sections[^1].SpanM;
         // 翼根オフセット (Origin.Y / 先頭セクションの SpanPositionMm) を維持した対称翼でも
-        // 実翼幅と一致するよう、展開スパンではなく最終セクションの絶対投影スパンから算出する。
-        var totalProjectedSpan = factor * wing.Sections[^1].ProjSpanM;
-        var mac = totalArea > 0.0 ? factor * halfMacNum / totalArea : 0.0;
-        return (totalArea, totalProjectedSpan, mac);
+        // 実翼幅と一致するよう、投影スパンは最終セクションの絶対投影スパンから算出する。
+        var projectedSpan = factor * wing.Sections[^1].ProjSpanM;
+        var mac = planformArea > 0.0 ? factor * halfMacNum / planformArea : 0.0;
+        return new WingReferenceDimensions(planformArea, planformSpan, projectedArea, projectedSpan, mac);
     }
 
     private static void AppendTag(StringBuilder sb, int indent, string tag, string value)

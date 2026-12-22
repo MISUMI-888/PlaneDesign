@@ -65,11 +65,12 @@ public partial class ExportDialog : Window
         }
 
         var safeProjectName = SanitizeFileStem(_project.Name);
+        var safeAeroDirName = AeroAsciiSanitizer.SanitizeFileName(_project.Name, "Plane");
         FuselagePdfPathTextBox.Text = Path.Combine(_defaultDirectory, $"{safeProjectName}_fuselage_master.pdf");
         AirfoilPdfPathTextBox.Text = Path.Combine(_defaultDirectory, $"{safeProjectName}_airfoil_master.pdf");
         ThreeViewPdfPathTextBox.Text = Path.Combine(_defaultDirectory, $"{safeProjectName}_three_view.pdf");
-        Xflr5OutputDirTextBox.Text = Path.Combine(_defaultDirectory, $"{safeProjectName}_xflr5");
-        Flow5OutputDirTextBox.Text = Path.Combine(_defaultDirectory, $"{safeProjectName}_flow5");
+        Xflr5OutputDirTextBox.Text = Path.Combine(_defaultDirectory, $"{safeAeroDirName}_xflr5");
+        Flow5OutputDirTextBox.Text = Path.Combine(_defaultDirectory, $"{safeAeroDirName}_flow5");
 
         AirfoilComboBox.ItemsSource = _project.Airfoils;
         var wings = _project.Parts.OfType<WingPart>().ToArray();

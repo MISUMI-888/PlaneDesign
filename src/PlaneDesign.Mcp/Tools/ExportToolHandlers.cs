@@ -493,7 +493,8 @@ public sealed class ExportToolHandlers
                 CruiseSpeedMs: cruiseSpeedMs,
                 TotalMassKg: totalMassKg,
                 CogM: [weight.Si.CgXM, weight.Si.CgYM, weight.Si.CgZM],
-                PolarReynolds: polarReynolds);
+                PolarReynolds: polarReynolds,
+                InertiaKgM2: [weight.Si.IxxKgM2, weight.Si.IyyKgM2, weight.Si.IzzKgM2, weight.Si.IxzKgM2]);
 
             var preflight = AeroPreflightChecker.Check(project, normalizedOutputDir, polarReynolds);
             if (!preflight.CanExport)

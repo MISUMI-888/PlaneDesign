@@ -156,7 +156,8 @@ public partial class ExportDialog
                 TotalMassKg: massKg,
                 CogM: [weight.Si.CgXM, weight.Si.CgYM, weight.Si.CgZM],
                 PolarReynolds: polarRe,
-                NCrit: nCrit);
+                NCrit: nCrit,
+                InertiaKgM2: [weight.Si.IxxKgM2, weight.Si.IyyKgM2, weight.Si.IzzKgM2, weight.Si.IxzKgM2]);
 
             var result = Flow5Exporter.ExportDesign(_project, outputDir, options);
 

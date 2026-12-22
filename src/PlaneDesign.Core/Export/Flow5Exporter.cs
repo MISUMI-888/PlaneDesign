@@ -15,7 +15,8 @@ public sealed record Flow5ExportOptions(
     double[]? CogM = null,
     IReadOnlyList<double>? PolarReynolds = null,
     double NCrit = 9.0,
-    IReadOnlyList<Flow5MassComponent>? MassComponents = null);
+    IReadOnlyList<Flow5MassComponent>? MassComponents = null,
+    double[]? InertiaKgM2 = null);
 
 public sealed record Flow5ExportResult(
     string DesignYamlPath,
@@ -374,9 +375,85 @@ public static class Flow5Exporter
             foilNameById[foil.Id] = uniqueName;
         }
 
+        var designName = AeroAsciiSanitizer.SanitizeIdentifier(project.Name, "Plane", out var designNameSanitized);
+        if (designNameSanitized)
+        {
+            warnings.Add(
+                $"Project name '{project.Name}' contained non-ASCII characters and was exported as '{designName}' for flow5ctl.");
+        }
+
+        var designNotes = AeroAsciiSanitizer.ContainsNonAscii(project.Notes)
+            ? AeroAsciiSanitizer.SanitizeIdentifier(project.Notes, string.Empty, out _)
+            : project.Notes.Trim();
+        if (AeroAsciiSanitizer.ContainsNonAscii(project.Notes))
+        {
+            warnings.Add(
+                "Project notes contained non-ASCII characters and were sanitized to ASCII for flow5ctl design.yaml.");
+        }
+
+        var sanitizedMassComponents = opts.MassComponents;
+        if ((sanitizedMassComponents is null || sanitizedMassComponents.Count == 0)
+            && EquivalentInertiaPointMasses.HasNonZeroDiagonalInertia(opts.InertiaKgM2))
+        {
+            var cog = opts.CogM ?? [0.0, 0.0, 0.0];
+            var inertia = opts.InertiaKgM2!;
+            var ixz = inertia.Length >= 4 ? inertia[3] : 0.0;
+            var pointMasses = EquivalentInertiaPointMasses.Build(
+                opts.TotalMassKg,
+                cog,
+                inertia[0],
+                inertia[1],
+                inertia[2],
+                ixz);
+            sanitizedMassComponents = pointMasses
+                .Select(static pm => new Flow5MassComponent(pm.Tag, pm.MassKg, [pm.Xm, pm.Ym, pm.Zm]))
+                .ToList();
+        }
+        else if (opts.MassComponents is { Count: > 0 } && opts.MassComponents.Any(static c => AeroAsciiSanitizer.ContainsNonAscii(c.Name)))
+        {
+            var usedTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<Flow5MassComponent>(opts.MassComponents.Count);
+            foreach (var comp in opts.MassComponents)
+            {
+                var safeTagBase = AeroAsciiSanitizer.SanitizeIdentifier(comp.Name, "Mass", out var tagSanitized);
+                var safeTag = AeroAsciiSanitizer.MakeUnique(safeTagBase, usedTags);
+                if (tagSanitized)
+                {
+                    warnings.Add(
+                        $"Mass component '{comp.Name}' contained non-ASCII characters and was exported as '{safeTag}' for flow5ctl.");
+                }
+
+                list.Add(comp with { Name = safeTag });
+            }
+
+            sanitizedMassComponents = list;
+        }
+
+        IReadOnlyList<double> resolvedPolarReynolds;
+        if (opts.PolarReynolds is { Count: > 0 })
+        {
+            resolvedPolarReynolds = opts.PolarReynolds;
+            WarnDuplicateRoundedReynolds(resolvedPolarReynolds, warnings);
+        }
+        else
+        {
+            var allSurfaces = new List<YamlSurface> { primaryMain };
+            if (elevatorSurface is not null) allSurfaces.Add(elevatorSurface);
+            if (finSurface is not null) allSurfaces.Add(finSurface);
+            allSurfaces.AddRange(extraSurfaces);
+            resolvedPolarReynolds = BuildDefaultPolarReynolds(allSurfaces, opts);
+        }
+
+        var renderOpts = opts with
+        {
+            MassComponents = sanitizedMassComponents,
+            PolarReynolds = resolvedPolarReynolds
+        };
+
         var yaml = RenderDesignYaml(
-            project,
-            opts,
+            designName,
+            designNotes,
+            renderOpts,
             airfoilEntries,
             foilNameById,
             primaryMain,
@@ -589,6 +666,13 @@ public static class Flow5Exporter
                 $"Wing '{wing.Name}' must have at least 2 sections (or MainWing root span > 0 for auto root extension).");
         }
 
+        // 翼根の XOffsetMm を Position.X へ繰り上げ、各セクションの offset を相対後退量（翼根=0）へ正規化する
+        var rootXOffsetMm = intermediate[0].XOffsetMm;
+        if (Math.Abs(rootXOffsetMm) > 1e-9)
+        {
+            originMm = originMm with { X = originMm.X + rootXOffsetMm };
+        }
+
         // H2: VTail 以外は投影スパン増分 dSpan を dSpan / cos(dihedral) で累積変換し展開スパン y を出力
         var sections = new List<YamlSection>(intermediate.Count);
         // オフセット維持した対称翼では先頭セクションの絶対スパン位置から展開スパンを開始する
@@ -624,7 +708,7 @@ public static class Flow5Exporter
             sections.Add(new YamlSection(
                 YM: cumulativeDevelopedMm * MmToMeter,
                 ChordM: cur.ChordMm * MmToMeter,
-                OffsetM: cur.XOffsetMm * MmToMeter,
+                OffsetM: (cur.XOffsetMm - rootXOffsetMm) * MmToMeter,
                 DihedralDeg: cur.DihedralDeg,
                 TwistDeg: cur.TwistDeg,
                 AirfoilId: cur.FoilId,
@@ -644,8 +728,19 @@ public static class Flow5Exporter
                 $"Wing '{wing.Name}' total spanwise panels ({rawSpanwise}) clamped to {totalSpanwise} for flow5ctl [1..120].");
         }
 
+        var rawName = string.IsNullOrWhiteSpace(wing.Name) ? role : wing.Name;
+        var surfaceName = AeroAsciiSanitizer.SanitizeIdentifier(
+            rawName,
+            AeroAsciiSanitizer.GetPartFallbackName(wing.Kind, wing.Role),
+            out var surfaceNameSanitized);
+        if (surfaceNameSanitized)
+        {
+            warnings.Add(
+                $"Wing name '{wing.Name}' contained non-ASCII characters and was exported as '{surfaceName}' for flow5ctl.");
+        }
+
         return new YamlSurface(
-            Name: string.IsNullOrWhiteSpace(wing.Name) ? role : wing.Name.Trim(),
+            Name: surfaceName,
             Role: role,
             OriginMm: originMm,
             IncidenceDeg: rootIncidenceDeg,
@@ -835,7 +930,8 @@ public static class Flow5Exporter
     }
 
     private static string RenderDesignYaml(
-        PlaneProject project,
+        string designName,
+        string designNotes,
         Flow5ExportOptions opts,
         IReadOnlyList<AirfoilEntry> airfoils,
         IReadOnlyDictionary<Guid, string> foilNameById,
@@ -849,8 +945,8 @@ public static class Flow5Exporter
         var sb = new StringBuilder();
 
         sb.Append("schema: flow5ctl/design/1\n");
-        sb.Append("name: ").Append(FormatYamlScalar(project.Name.Trim())).Append('\n');
-        sb.Append("description: ").Append(FormatYamlScalar(project.Notes.Trim())).Append('\n');
+        sb.Append("name: ").Append(FormatYamlScalar(designName)).Append('\n');
+        sb.Append("description: ").Append(FormatYamlScalar(designNotes)).Append('\n');
         sb.Append("preset: custom\n");
 
         sb.Append("units:\n");
@@ -1027,6 +1123,24 @@ public static class Flow5Exporter
             }
         }
 
+        if (opts.InertiaKgM2 is not null)
+        {
+            if (opts.InertiaKgM2.Length is not (3 or 4))
+            {
+                throw new ArgumentException(
+                    "InertiaKgM2 must have 3 [Ixx, Iyy, Izz] or 4 [Ixx, Iyy, Izz, Ixz] elements.",
+                    nameof(opts.InertiaKgM2));
+            }
+            for (var i = 0; i < opts.InertiaKgM2.Length; i++)
+            {
+                NumericGuards.EnsureFinite(opts.InertiaKgM2[i], nameof(opts.InertiaKgM2));
+                if (i < 3)
+                {
+                    NumericGuards.EnsureNonNegative(opts.InertiaKgM2[i], nameof(opts.InertiaKgM2));
+                }
+            }
+        }
+
         if (opts.MassComponents is not null)
         {
             foreach (var comp in opts.MassComponents)
@@ -1045,6 +1159,69 @@ public static class Flow5Exporter
                 {
                     NumericGuards.EnsureFinite(comp.PositionM[i], nameof(opts.MassComponents));
                 }
+            }
+        }
+    }
+
+    private static IReadOnlyList<double> BuildDefaultPolarReynolds(
+        IReadOnlyList<YamlSurface> surfaces,
+        Flow5ExportOptions opts)
+    {
+        var chords = surfaces
+            .SelectMany(static s => s.Sections)
+            .Select(static sec => sec.ChordM)
+            .Where(static c => c > 0.0 && double.IsFinite(c))
+            .ToArray();
+
+        var minChord = chords.Length > 0 ? chords.Min() : 0.08;
+        var maxChord = chords.Length > 0 ? chords.Max() : 0.25;
+        var minReRaw = opts.CruiseSpeedMs * minChord / opts.ViscosityM2S;
+        var maxReRaw = opts.CruiseSpeedMs * maxChord / opts.ViscosityM2S;
+
+        var start = minReRaw >= 20_000.0 ? 20_000.0 : 10_000.0;
+        var end = Math.Max(100_000.0, Math.Ceiling((maxReRaw * 2.0) / 10_000.0) * 10_000.0);
+
+        var list = new List<double>();
+        var current = start;
+        while (current <= end + 1e-6)
+        {
+            list.Add(current);
+            var step = current < 100_000.0 ? 10_000.0 : (current < 200_000.0 ? 20_000.0 : 50_000.0);
+            current += step;
+            if (list.Count >= 16)
+            {
+                break;
+            }
+        }
+
+        return list;
+    }
+
+    private static void WarnDuplicateRoundedReynolds(IReadOnlyList<double> reList, List<string> warnings)
+    {
+        var groups = new Dictionary<string, List<double>>(StringComparer.Ordinal);
+        foreach (var re in reList)
+        {
+            var label = string.Create(CultureInfo.InvariantCulture, $"T1_Re{re / 1_000_000.0:F2}");
+            if (!groups.TryGetValue(label, out var bucket))
+            {
+                bucket = [];
+                groups[label] = bucket;
+            }
+
+            if (!bucket.Any(existing => Math.Abs(existing - re) <= 1e-6))
+            {
+                bucket.Add(re);
+            }
+        }
+
+        foreach (var (label, values) in groups)
+        {
+            if (values.Count > 1)
+            {
+                var formatted = string.Join(", ", values.Select(static v => v.ToString("0.##", CultureInfo.InvariantCulture)));
+                warnings.Add(
+                    $"Distinct PolarReynolds ({formatted}) round to the same flow5 polar name '{label}', which can cause viscous interpolation collisions.");
             }
         }
     }

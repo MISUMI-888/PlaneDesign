@@ -11,19 +11,34 @@ namespace PlaneDesign.Core.Export;
 public static class XfoilExporter
 {
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
-    private static readonly HashSet<char> InvalidChars = [.. Path.GetInvalidFileNameChars(), '<', '>', ':', '"', '/', '\\', '|', '?', '*'];
 
     public static string FormatSeligDat(AirfoilData airfoil)
     {
         ArgumentNullException.ThrowIfNull(airfoil);
         airfoil.Validate();
 
-        var headerName = NormalizeHeaderName(airfoil.Name);
+        var headerName = AeroAsciiSanitizer.SanitizeIdentifier(airfoil.Name, "airfoil", out _);
         var sb = new StringBuilder(airfoil.Points.Count * 24 + headerName.Length + 4);
         sb.Append(headerName).Append('\n');
 
-        foreach (var point in airfoil.Points)
+        var points = airfoil.Points;
+        // AirfoilParser appends Points[0] to close open-TE polygons for CAD/PDF rendering.
+        // For XFOIL/XFLR5/flow5 Selig .dat output, omit that single wrap-around duplicate point
+        // so the trailing edge does not gain a vertical closing panel.
+        const double TrailingEdgeXGapTolerance = 1e-4;
+        var exportCount = points.Count;
+        if (exportCount >= 4
+            && points[^1].DistanceTo(points[0]) <= 1e-9
+            && points[^2].DistanceTo(points[0]) > 1e-9
+            && Math.Abs(points[^2].X - points[0].X) <= TrailingEdgeXGapTolerance
+            && Math.Abs(points[^2].Y - points[0].Y) > 1e-9)
         {
+            exportCount--;
+        }
+
+        for (var i = 0; i < exportCount; i++)
+        {
+            var point = points[i];
             sb.Append(string.Create(CultureInfo.InvariantCulture, $"{point.X:F6} {point.Y:F6}"))
               .Append('\n');
         }
@@ -79,30 +94,6 @@ public static class XfoilExporter
     internal static string NormalizeHeaderName(string name) =>
         name.Replace('\r', ' ').Replace('\n', ' ').Trim();
 
-    internal static string SanitizeFileName(string name)
-    {
-        var trimmed = NormalizeHeaderName(name);
-        var sb = new StringBuilder(trimmed.Length);
-        var lastWasUnderscore = false;
-
-        foreach (var ch in trimmed)
-        {
-            if (InvalidChars.Contains(ch) || char.IsWhiteSpace(ch) || char.IsControl(ch))
-            {
-                if (!lastWasUnderscore && sb.Length > 0)
-                {
-                    sb.Append('_');
-                    lastWasUnderscore = true;
-                }
-            }
-            else
-            {
-                sb.Append(ch);
-                lastWasUnderscore = false;
-            }
-        }
-
-        var result = sb.ToString().Trim('_', '.');
-        return string.IsNullOrEmpty(result) ? "airfoil" : result;
-    }
+    internal static string SanitizeFileName(string name) =>
+        AeroAsciiSanitizer.SanitizeFileName(name, "airfoil");
 }

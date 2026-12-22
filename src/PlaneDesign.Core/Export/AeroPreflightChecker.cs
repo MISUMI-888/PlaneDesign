@@ -37,6 +37,7 @@ public static class AeroPreflightChecker
         CheckZeroChordSections(project, issues);
         CheckFlatPlateSections(project, issues);
         CheckPolarReynoldsCollisions(polarReynoldsNumbers, issues);
+        CheckMainWingSpanPanelCount(project, issues);
         CheckTailZOverlap(project, issues);
 
         var canExport = issues.All(static issue => issue.Severity != PreflightSeverity.Error);
@@ -197,7 +198,7 @@ public static class AeroPreflightChecker
         string outputDirectoryPath,
         List<PreflightIssue> issues)
     {
-        if (ContainsNonAscii(outputDirectoryPath))
+        if (AeroAsciiSanitizer.ContainsNonAscii(outputDirectoryPath))
         {
             issues.Add(new PreflightIssue(
                 PreflightSeverity.Error,
@@ -205,22 +206,22 @@ public static class AeroPreflightChecker
                 $"Output directory path contains non-ASCII characters, which can fail in XFLR5/XFOIL: '{outputDirectoryPath}'."));
         }
 
-        if (ContainsNonAscii(project.Name))
+        if (AeroAsciiSanitizer.ContainsNonAscii(project.Name))
         {
             issues.Add(new PreflightIssue(
-                PreflightSeverity.Error,
-                "NON_ASCII_PATH_OR_NAME",
-                $"Project name contains non-ASCII characters, which can fail in XFLR5/XFOIL: '{project.Name}'."));
+                PreflightSeverity.Warning,
+                "NON_ASCII_NAME_AUTO_SANITIZED",
+                $"Project name '{project.Name}' contains non-ASCII characters and will be automatically sanitized to ASCII on export."));
         }
 
         foreach (var part in project.Parts)
         {
-            if (part is not null && ContainsNonAscii(part.Name))
+            if (part is not null && AeroAsciiSanitizer.ContainsNonAscii(part.Name))
             {
                 issues.Add(new PreflightIssue(
-                    PreflightSeverity.Error,
-                    "NON_ASCII_PATH_OR_NAME",
-                    $"Part '{part.Name}' ({part.Kind}) contains non-ASCII characters, which can fail in XFLR5/flow5."));
+                    PreflightSeverity.Warning,
+                    "NON_ASCII_NAME_AUTO_SANITIZED",
+                    $"Part '{part.Name}' ({part.Kind}) contains non-ASCII characters and will be automatically sanitized to ASCII on export."));
             }
         }
 
@@ -242,12 +243,12 @@ public static class AeroPreflightChecker
             }
 
             checkedAirfoilIds.Add(airfoil.Id);
-            if (ContainsNonAscii(airfoil.Name))
+            if (AeroAsciiSanitizer.ContainsNonAscii(airfoil.Name))
             {
                 issues.Add(new PreflightIssue(
-                    PreflightSeverity.Error,
-                    "NON_ASCII_PATH_OR_NAME",
-                    $"Embedded airfoil name contains non-ASCII characters: '{airfoil.Name}'."));
+                    PreflightSeverity.Warning,
+                    "NON_ASCII_NAME_AUTO_SANITIZED",
+                    $"Embedded airfoil name '{airfoil.Name}' contains non-ASCII characters and will be automatically sanitized to ASCII on export."));
             }
         }
 
@@ -262,12 +263,12 @@ public static class AeroPreflightChecker
 
                 if (airfoilsById.TryGetValue(section.AirfoilId.Value, out var foil)
                     && checkedAirfoilIds.Add(foil.Id)
-                    && ContainsNonAscii(foil.Name))
+                    && AeroAsciiSanitizer.ContainsNonAscii(foil.Name))
                 {
                     issues.Add(new PreflightIssue(
-                        PreflightSeverity.Error,
-                        "NON_ASCII_PATH_OR_NAME",
-                        $"Wing '{wing.Name}' references airfoil with non-ASCII name: '{foil.Name}'."));
+                        PreflightSeverity.Warning,
+                        "NON_ASCII_NAME_AUTO_SANITIZED",
+                        $"Wing '{wing.Name}' references airfoil '{foil.Name}' containing non-ASCII characters; it will be automatically sanitized to ASCII on export."));
                 }
             }
         }
@@ -322,6 +323,29 @@ public static class AeroPreflightChecker
         }
     }
 
+    private static void CheckMainWingSpanPanelCount(PlaneProject project, List<PreflightIssue> issues)
+    {
+        const int recommendedMinSpanPanels = 24;
+        var wings = project.Parts.OfType<WingPart>().ToArray();
+        var mappedMainWingId = project.AeroEdgeMapping?.MainWingId;
+        var mainWing = (mappedMainWingId.HasValue ? wings.FirstOrDefault(w => w.Id == mappedMainWingId.Value) : null)
+            ?? wings.FirstOrDefault(static w => w.Kind == PartKind.MainWing || w.Role == PartRole.MainWing);
+
+        if (mainWing is null || mainWing.Sections.Count < 2)
+        {
+            return;
+        }
+
+        var totalSpanPanels = mainWing.Sections.Take(mainWing.Sections.Count - 1).Sum(static s => Math.Max(1, s.SpanPanels));
+        if (totalSpanPanels < recommendedMinSpanPanels)
+        {
+            issues.Add(new PreflightIssue(
+                PreflightSeverity.Warning,
+                "COARSE_SPAN_PANELS",
+                $"Main wing '{mainWing.Name}' has only {totalSpanPanels} spanwise panels (< {recommendedMinSpanPanels}); L/D may appear optimistic. Consider 36–40 spanwise panels for convergence."));
+        }
+    }
+
     private static void CheckTailZOverlap(PlaneProject project, List<PreflightIssue> issues)
     {
         var hTails = project.Parts
@@ -348,22 +372,5 @@ public static class AeroPreflightChecker
                 }
             }
         }
-    }
-
-    private static bool ContainsNonAscii(string? value)
-    {
-        if (string.IsNullOrEmpty(value))
-        {
-            return false;
-        }
-
-        foreach (var ch in value)
-        {
-            if (!char.IsAscii(ch))
-            {
-                return true;
-            }
-        }
-        return false;
     }
 }
